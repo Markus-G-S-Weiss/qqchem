@@ -11,7 +11,7 @@ Usage:
 Author:
     Markus G. S. Weiss
 Date:
-    2024-03-07
+    2024-09-27
 """
 
 import argparse
@@ -27,6 +27,7 @@ CLUSTER_CONFIGS = {
         "default_partition": "sterling",
         "mem_per_cpu": 4000,  # MB
         "default_time": "7-00:00:00",  # 7 days
+        "scratch_base_dir": "/scratch/ganymede2/$USER",  # Base directory for scratch files
         "exclude_nodes": {
             "sterling": ["g-07-02"],  # GPU node(s) to exclude for sterling partition
             # Add other partitions here if needed
@@ -53,6 +54,7 @@ CLUSTER_CONFIGS = {
         "default_partition": "normal",
         "mem_per_cpu": 3000,  # MB
         "default_time": "2-00:00:00",  # 2 days
+        "scratch_base_dir": "/scratch/juno/$USER",  # Base directory for scratch files
         "exclude_nodes": {},  # No default exclusions for juno
         "qchem_versions": {
             '6.3.0': {
@@ -118,6 +120,10 @@ def parse_arguments():
         help='Set or overwrite the mem_total value in Q-Chem input file (default: 2000) (in MB)'
     )
     parser.add_argument(
+        '-M', '--mem-per-cpu', type=int,
+        help='Memory per CPU in MB (default: cluster-specific value)'
+    )
+    parser.add_argument(
         '-t', '--time', dest='walltime', default=default_time, 
         help=f'Wall time in SLURM format (default: {default_time})'
     )
@@ -150,7 +156,7 @@ def parse_arguments():
         help='Do not delete the scratch directory after completion'
         )
     parser.add_argument(
-        '--node', '-N', dest='node', 
+        '--node', '-N', dest='nodename', 
         help='Node to submit the job to'
     )
     parser.add_argument(
@@ -552,10 +558,11 @@ def generate_slurm_script(
     slurm_script = f'{job_name}.slurm'
     slurm_script_path = Path(slurm_script)
 
-    # Get cluster config for node exclusions
+    # Get configuration from cluster config
     cluster_config = CLUSTER_CONFIGS.get(cluster_name, CLUSTER_CONFIGS["g2"])
     exclude_config = cluster_config.get("exclude_nodes", {})
     partition_excludes = exclude_config.get(args.partition, [])
+    scratch_base_dir = cluster_config.get("scratch_base_dir")
 
     with slurm_script_path.open('w') as f:
         # SLURM directives
@@ -580,9 +587,9 @@ def generate_slurm_script(
         f.write(f'#SBATCH --time={args.walltime}\n')
 
         # Node and exclude settings
-        if args.node:
-            f.write(f'#SBATCH --nodelist={args.node}\n')
-            
+        if args.nodename:
+            f.write(f'#SBATCH --nodelist={args.nodename}\n')
+
         # Handle node exclusions - combine user-specified excludes with config excludes
         exclude_nodes = args.exclude
         if partition_excludes:
@@ -636,11 +643,18 @@ def generate_slurm_script(
         if args.scratch:
             f.write(f'export QCSCRATCH={args.scratch}\n')
         else:
+            f.write(f'export QCSCRATCH={scratch_base_dir}\n')
             f.write('export scrname=q${SLURM_JOB_ID}${random_str}\n')
             f.write('echo "QCSCRATCH is set to $QCSCRATCH/$scrname"\n')
 
+        f.write('\n# Start Q-Chem job\n')
+        f.write('echo "Starting Q-Chem job with SLURM job ID: $SLURM_JOB_ID"\n')
+        f.write('echo "Running on host $(hostname)"\n')
+        f.write('echo "Time is $(date)"\n')
+        f.write('echo "Directory is $ORIG"\n')
+        f.write('echo "SCRATCH_DIR is set to $QCSCRATCH"\n')
+        f.write('echo "Cluster: $CLUSTER_NAME"\n')
         f.write('\n# Record start time\n')
-        f.write('echo "Starting Q-Chem job at $(date)"\n')
         f.write('start_time=$(date +%s)\n')
 
         f.write('\n# Run Q-Chem job\n')
@@ -673,6 +687,7 @@ def generate_slurm_script(
             qchem_cmd += '$scrname'
 
         f.write(f'echo $PWD\n')
+        f.write('\n')
         # Run Q-Chem command
         f.write(f'{qchem_cmd} || {{ echo "Warning: Q-Chem execution might have failed."; }}\n')
 
@@ -761,7 +776,8 @@ def main():
     
     # Get cluster config
     _, cluster_config = detect_cluster()
-    mem_per_cpu = cluster_config["mem_per_cpu"]
+    # Use user-provided mem-per-cpu if specified, otherwise use cluster default
+    mem_per_cpu = getattr(args, 'mem_per_cpu', None) or cluster_config["mem_per_cpu"]
     
     input_path = Path(args.input_file)
     lines = read_input_file(input_path)
