@@ -4,7 +4,7 @@
 [![GitHub top language](https://img.shields.io/github/languages/top/Markus-G-S-Weiss/qqchem.svg)]()
 
 *Created by Markus G. S. Weiss on 2024-10-24.*
-*Last updated: 2024-10-17*
+*Last updated: 2024-11-21*
 
 qqchem is a lightweight Python tool that streamlines the process of submitting Q-Chem quantum chemistry calculations to SLURM job schedulers with intelligent resource allocation and job management. It automatically detects and configures memory settings and parallelization options for optimal Q-Chem performance on HPC clusters.
 
@@ -12,7 +12,7 @@ qqchem is a lightweight Python tool that streamlines the process of submitting Q
 
 - Automatically detects and adjusts `mem_total` values in Q-Chem input files.
 - Intelligently maps CPU and memory allocation between Q-Chem and SLURM.
-- Support for multiple parallelization modes: OpenMP, OpenMPI, and hybrid.
+- Support for multiple parallelization modes: OpenMP and OpenMPI.
 - Smart memory management with adjustable `mem_total` settings.
 - Configurable scratch directory management with Q-Chem's QCSCRATCH environment.
 - Support for multiple Q-Chem versions (6.2.1 and custom installations).
@@ -27,7 +27,7 @@ qqchem provides a single command-line executable with extensive configuration op
 - **Job Submission**: Generates and submits tailored SLURM scripts for Q-Chem jobs.
 - **Input File Modification**: Automatically adjusts `mem_total` settings in Q-Chem input files.
 - **Resource Management**: Optimizes computational resource allocation with memory validation.
-- **Parallelization Control**: Handles OpenMP, OpenMPI, and hybrid parallelization schemes.
+- **Parallelization Control**: Handles OpenMP and OpenMPI parallelization schemes.
 
 ## Installation Instructions
 
@@ -95,13 +95,13 @@ Run the executable with the following syntax:
 - `-c, --cpus NUM`: Number of CPUs per task (threads) for OpenMP parallelization
 - `-p, --parallel NUM`: Number of MPI processes for OpenMPI parallelization
 - `-m, --memory MB`: Set or overwrite the mem_total value in Q-Chem input file (in MB)
-- `-t, --time TIME`: Wall time in SLURM format (default: 1-00:00:00)
+- `-t, --time TIME`: Wall time in SLURM format (default: 7-00:00:00)
 - `--partition PART`: SLURM partition name (default: sterling)
 - `--version VER`: Q-Chem version to use (default: 6.2.1)
-- `--parallel-type TYPE`: Parallelization type: openmp, openmpi, or hybrid (default: openmp)
-- `--dryrun`: Create the submission script without running it
+- `-P, --parallel-type TYPE`: Parallelization type: openmp or openmpi (default: openmp)
+- `-d, --dryrun`: Create the submission script without running it
 - `--save-scratch`: Preserve scratch directory after job completion
-- `--save-all`: Save all files from scratch directory back to working directory
+- `-f, --save-all`: Save all files from scratch directory back to working directory
 
 ## Example Usage
 
@@ -115,12 +115,6 @@ To run with OpenMPI parallelization:
 
    ```
    qqchem calculation.inp --parallel-type openmpi -p 4
-   ```
-
-To run with hybrid parallelization (MPI + OpenMP):
-
-   ```
-   qqchem calculation.inp --parallel-type hybrid -p 2 -c 4
    ```
 
 To specify memory and walltime:
@@ -143,7 +137,7 @@ To preserve scratch directory and save all files:
 
 ## Parallelization Options
 
-qqchem supports three parallelization modes:
+qqchem supports two parallelization modes:
 
 1. **OpenMP** (default): Single-process, multi-threaded
    - Use `-c/--cpus` to specify number of threads
@@ -153,21 +147,17 @@ qqchem supports three parallelization modes:
    - Use `--parallel-type openmpi` and `-p/--parallel` to specify MPI processes
    - Example: `qqchem input.inp --parallel-type openmpi -p 4`
 
-3. **Hybrid**: Multi-process with multi-threading per process
-   - Use `--parallel-type hybrid`, `-p/--parallel` for MPI processes, and `-c/--cpus` for threads per process
-   - Example: `qqchem input.inp --parallel-type hybrid -p 2 -c 4`
-
 ## Advanced Options
 
-- `--name NAME`: Specify custom job name
-- `--output FILE`: Custom output file name
-- `--error FILE`: Custom error file name
-- `--scratch DIR`: Specify custom scratch directory name
-- `--node NODE`: Request specific compute node
-- `--exclude NODES`: Exclude specific nodes (comma-separated)
-- `--force`: Proceed despite memory/resource mismatches
+- `-n, --name NAME`: Specify custom job name
+- `-o, --output FILE`: Custom output file name
+- `-e, --error FILE`: Custom error file name
+- `-s, --scratch DIR`: Specify custom scratch directory name
+- `-N, --node NODE`: Request specific compute node
+- `-x, --exclude NODES`: Exclude specific nodes (comma-separated)
+- `-F, --force`: Proceed despite memory/resource mismatches
 - `--save`: Save essential files from scratch directory
-- `--save-slurm`: Keep SLURM script after submission
+- `-k, --save-slurm`: Keep SLURM script after submission
 - `--qcsetup FILE`: Path to custom qcsetup file (required for modqchem version)
 
 ## Memory Management
@@ -177,7 +167,6 @@ The script performs intelligent memory validation:
 1. It calculates total Q-Chem memory requirements based on parallelization mode:
    - **OpenMP**: `mem_total` value
    - **OpenMPI**: `mem_total × number_of_processes`
-   - **Hybrid**: `mem_total × number_of_processes`
 
 2. It compares against available SLURM memory (4000 MB per CPU by default)
 
