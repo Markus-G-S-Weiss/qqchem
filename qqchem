@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+"""
+This script submits Q-Chem jobs to a SLURM scheduler.
+
+It parses the Q-Chem input file, adjusts settings as specified,
+generates a SLURM script, and submits the job.
+
+Usage:
+    submit_qchem_job.py [options] input_file
+
+Author:
+    Markus G. S. Weiss
+Date:
+    2024-10-24
+"""
 
 import argparse
 import os
@@ -6,16 +20,26 @@ import subprocess
 import sys
 import re
 
-# Define Q-Chem version settings at the top for easy modification
+# Define Q-Chem version settings for easy modification
 QCHEM_VERSIONS = {
     '6.2.1': {
         'module_loads': ['module load qchem/6.2.1'],
-        'qcsetup_file': '',  # If needed
+        'qcsetup_file': '',  # Specify if needed
     },
     # Add more versions as needed
 }
 
+
 def parse_mem_total_from_input(lines):
+    """
+    Parse mem_total values from Q-Chem input file lines.
+
+    Args:
+        lines (list): List of strings representing lines in the Q-Chem input file.
+
+    Returns:
+        list: A list of mem_total values found in the input file.
+    """
     mem_total_list = []
     in_rem_block = False
     for line in lines:
@@ -37,7 +61,20 @@ def parse_mem_total_from_input(lines):
                         pass
     return mem_total_list
 
+
 def adjust_mem_total_in_input(lines, mem_total_value):
+    """
+    Adjust the mem_total value in the Q-Chem input file.
+
+    If mem_total is not found in the $rem block, it is added.
+
+    Args:
+        lines (list): List of strings representing lines in the Q-Chem input file.
+        mem_total_value (float): The mem_total value to set.
+
+    Returns:
+        list: The modified list of lines.
+    """
     new_lines = []
     in_rem_block = False
     mem_total_found_in_block = False
@@ -64,55 +101,62 @@ def adjust_mem_total_in_input(lines, mem_total_value):
             new_lines.append(line)
     return new_lines
 
+
 def main():
+    """
+    Main function to parse arguments, process the input file,
+    generate the SLURM script, and submit the job.
+    """
     parser = argparse.ArgumentParser(description='Submit Q-Chem job to SLURM')
     parser.add_argument('input_file', help='Q-Chem input file')
 
+    # Optional arguments
     parser.add_argument('-c', '--cpus', type=int,
                         help='Number of CPUs per task (threads)')
     parser.add_argument('-p', '--parallel', type=int,
                         help='Number of MPI processes to run Q-Chem with')
     parser.add_argument('-m', '--memory', type=int,
                         help='Set or overwrite the mem_total value in Q-Chem input file (in MB)')
-    parser.add_argument('-t', '--time', dest='walltime', default='1-00:00:00',
-                        help='Wall time in SLURM format (default: 1-00:00:00)')
-    parser.add_argument('--partition', default='sterling',
+    parser.add_argument('-t', '--time', dest='walltime', default='7-00:00:00',
+                        help='Wall time in SLURM format (default: 7-00:00:00)')
+    parser.add_argument('--partition', '-q', default='sterling',
                         help='Partition name (default: sterling)')
-    parser.add_argument('--name', dest='job_name',
+    parser.add_argument('--name', '-n', dest='job_name',
                         help='Specifies the name of the job (default: input file name)')
-    parser.add_argument('--output',
+    parser.add_argument('--output', '-o',
                         help='Output file name (default: input file with .out extension)')
-    parser.add_argument('--error',
+    parser.add_argument('--error', '-e',
                         help='Error file name (default: input file with .err extension)')
-    parser.add_argument('--scratch', type=str,
+    parser.add_argument('--scratch', '-s', type=str,
                         help='Specify scratch directory name (default: unique name generated under base scratch directory)')
-    parser.add_argument('--dryrun', action='store_true', default=False,
+    parser.add_argument('--dryrun', '-d', action='store_true', default=False,
                         help='Just creates the script file rather than running it')
     parser.add_argument('--save-scratch', action='store_true',
                         help='Do not delete the scratch directory after completion')
-    parser.add_argument('--node', dest='node', help='Node to submit the job to')
-    parser.add_argument('--exclude', help='Nodes to exclude (comma-separated list)')
-    parser.add_argument('--force', action='store_true',
+    parser.add_argument('--node', '-N', dest='node', help='Node to submit the job to')
+    parser.add_argument('--exclude', '-x', help='Nodes to exclude (comma-separated list)')
+    parser.add_argument('--force', '-F', action='store_true',
                         help='Proceed even if there are mismatches between specified and input file values')
-    parser.add_argument('--version', type=str,
+    parser.add_argument('--version', '-v', type=str,
                         default='6.2.1',
                         help='Q-Chem version to use (e.g., 6.2.1, modqchem) (default: 6.2.1)')
     parser.add_argument('--qcsetup', type=str,
                         help='Path to custom qcsetup file (required if version is "modqchem")')
-    parser.add_argument('--parallel-type', type=str, choices=['openmp', 'openmpi', 'hybrid'],
-                        default='openmp', help='Choose openmp, openmpi, or hybrid (default: openmp)')
+    parser.add_argument('--parallel-type', '-P', type=str, choices=['openmp', 'openmpi'],
+                        default='openmp', help='Choose openmp or openmpi (default: openmp)')
     parser.add_argument('--save', action='store_true',
                         help='Save essential files with optional savename (default savename is job name)')
-    parser.add_argument('--save-all', action='store_true',
+    parser.add_argument('--save-all', '-f', action='store_true',
                         help='Save all files with optional savename (default savename is job name)')
-    parser.add_argument('--save-slurm', action='store_true',
-                        help='Do not remove SLURM script in from current directory')
+    parser.add_argument('--save-slurm', '-k', action='store_true',
+                        help='Do not remove SLURM script from current directory')
 
     args = parser.parse_args()
 
     input_file = args.input_file
     if not os.path.isfile(input_file):
-        print(f"Error: Input file {input_file} does not exist", file=sys.stderr)
+        print(f"Error: Input file '{input_file}' does not exist. Please check the file path and try again.",
+              file=sys.stderr)
         sys.exit(1)
 
     # Generate output file name
@@ -145,46 +189,39 @@ def main():
         if args.parallel is not None:
             qchem_processors = args.parallel
         else:
-            print("Error: --parallel (-p) must be specified when using --parallel-type openmpi", file=sys.stderr)
+            print("Error: The '--parallel' (-p) option must be specified when using '--parallel-type openmpi'.",
+                  file=sys.stderr)
             sys.exit(1)
         cpus = args.cpus if args.cpus is not None else 1
     elif args.parallel_type == 'openmp':
         cpus = args.cpus if args.cpus is not None else 1
         qchem_processors = 1
-    elif args.parallel_type == 'hybrid':
-        if args.parallel is not None and args.cpus is not None:
-            qchem_processors = args.parallel
-            cpus = args.cpus
-        else:
-            print("Error: Both --cpus (-c) and --parallel (-p) must be specified when using --parallel-type hybrid", file=sys.stderr)
-            sys.exit(1)
     else:
-        print("Error: Unknown parallel type", file=sys.stderr)
+        print("Error: Unknown parallel type specified.", file=sys.stderr)
         sys.exit(1)
 
-    # Handle memory
+    # Handle memory settings
     if args.memory is not None:
         mem_total_value = args.memory  # In MB
         errors = []
 
         if args.parallel_type == 'openmpi':
             total_qchem_memory = mem_total_value * qchem_processors  # MB
-            total_slurm_memory = qchem_processors * 4000  # MB
+            total_slurm_memory = qchem_processors * cpus * 4000  # MB
         elif args.parallel_type == 'openmp':
             total_qchem_memory = mem_total_value  # MB
             total_slurm_memory = cpus * 4000  # MB
-        elif args.parallel_type == 'hybrid':
-            total_qchem_memory = mem_total_value * qchem_processors  # MB
-            total_slurm_memory = qchem_processors * cpus * 4000  # MB
 
         if total_qchem_memory > total_slurm_memory:
-            errors.append(f"Total Q-Chem memory ({total_qchem_memory} MB) exceeds total SLURM memory ({total_slurm_memory} MB).")
+            errors.append(f"Total Q-Chem memory ({total_qchem_memory} MB) exceeds total SLURM memory "
+                          f"({total_slurm_memory} MB).")
 
         if errors and not args.force:
             print("Error: Memory configuration issues detected:", file=sys.stderr)
             for error in errors:
                 print(f"  - {error}", file=sys.stderr)
-            print("Adjust --memory, --cpus, or --parallel to ensure total Q-Chem memory does not exceed total SLURM memory.", file=sys.stderr)
+            print("Adjust '--memory', '--cpus', or '--parallel' to ensure total Q-Chem memory does not exceed "
+                  "total SLURM memory.", file=sys.stderr)
             sys.exit(1)
         elif errors and args.force:
             print("Warning: Proceeding despite memory configuration issues:", file=sys.stderr)
@@ -195,12 +232,12 @@ def main():
         lines = adjust_mem_total_in_input(lines, mem_total_value)
         with open(input_file, 'w') as f:
             f.writelines(lines)
-        print(f"Input file {input_file} overwritten with adjusted mem_total value.")
+        print(f"Input file '{input_file}' overwritten with adjusted mem_total value.")
 
     # Version settings
     if args.version == 'modqchem':
         if not args.qcsetup:
-            print("Error: --qcsetup must be specified when using version 'modqchem'", file=sys.stderr)
+            print("Error: The '--qcsetup' option must be specified when using version 'modqchem'.", file=sys.stderr)
             sys.exit(1)
         module_load_commands = []
         qcsetup_file = args.qcsetup
@@ -209,14 +246,14 @@ def main():
         module_load_commands = version_info.get('module_loads', [])
         qcsetup_file = version_info.get('qcsetup_file', '')
     else:
-        print(f"Error: Q-Chem version {args.version} is not recognized.", file=sys.stderr)
-        print(f"Available versions: {', '.join(QCHEM_VERSIONS.keys())} or 'modqchem'", file=sys.stderr)
+        print(f"Error: Q-Chem version '{args.version}' is not recognized.", file=sys.stderr)
+        print(f"Available versions: {', '.join(QCHEM_VERSIONS.keys())} or 'modqchem'.", file=sys.stderr)
         sys.exit(1)
 
-    with open(f'{job_name}.slurm', 'w') as f:
-    # Create temporary file for the SLURM script
-    #with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.slurm', dir='.') as f:
-        slurm_script = f.name
+    # Write SLURM script to a file named '{job_name}.slurm'
+    slurm_script = f'{job_name}.slurm'
+    with open(slurm_script, 'w') as f:
+        # SLURM directives
         f.write('#!/bin/bash\n')
         f.write(f'#SBATCH --export=ALL\n')
         f.write(f'#SBATCH --job-name={job_name}\n')
@@ -225,8 +262,9 @@ def main():
 
         # Partition setting
         f.write(f'#SBATCH --partition={args.partition}\n')
+        #f.write(f'#SBATCH --exclude=compute-2-07-01,compute-2-07-02\n')
 
-        # SLURM directives
+        # Resource allocation
         f.write(f'#SBATCH --nodes=1\n')
         f.write(f'#SBATCH --ntasks={qchem_processors}\n')
         f.write(f'#SBATCH --cpus-per-task={cpus}\n')
@@ -243,15 +281,14 @@ def main():
         if args.exclude:
             f.write(f'#SBATCH --exclude={args.exclude}\n')
 
-        f.write('\n')
-        f.write('# Load modules\n')
+        f.write('\n# Load modules\n')
         f.write('module purge\n')
         for cmd in module_load_commands:
             f.write(f'{cmd}\n')
 
-        # Load OpenMPI module if using OpenMPI or hybrid
-        if args.parallel_type in ['openmpi', 'hybrid']:
-            f.write('module load openmpi/4.1.1\n')  # Adjust the version as needed
+        # Load OpenMPI module if using OpenMPI
+        if args.parallel_type == 'openmpi':
+            f.write('module load gnu12/12.3.0 openmpi4/4.1.6\n')  # Adjust the version as needed
 
         # Source qcsetup file
         if qcsetup_file:
@@ -266,22 +303,19 @@ def main():
         f.write('\n')
 
         # Set scratch directory
-        f.write('ORIG=$PWD\n')
-        f.write('timestamp=$(date +%Y%m%d%H%M%S)\n')
-        f.write('random_str=$(tr -dc a-z0-9 </dev/urandom | head -c 8)\n')
+        f.write('export ORIG=$PWD\n')
+        f.write('random_str=$(tr -dc a-z0-9 </dev/urandom | head -c 3)\n')
         if args.scratch:
             f.write(f'export QCSCRATCH={args.scratch}\n')
         else:
-            f.write('QCSCRATCH_DIR=qchem_${SLURM_JOB_ID}_${timestamp}_${random_str}\n')
-            f.write('echo "QCSCRATCH is set to $QCSCRATCH/$QCSCRATCH_DIR"\n')
+            f.write('export scrname=q${SLURM_JOB_ID}${random_str}\n')
+            f.write('echo "QCSCRATCH is set to $QCSCRATCH/$scrname"\n')
 
-        f.write('\n')
-        f.write('# Record start time\n')
+        f.write('\n# Record start time\n')
         f.write('echo "Starting Q-Chem job at $(date)"\n')
         f.write('start_time=$(date +%s)\n')
 
-        f.write('\n')
-        f.write('# Run Q-Chem job\n')
+        f.write('\n# Run Q-Chem job\n')
 
         # Build Q-Chem command
         qchem_cmd = 'qchem '
@@ -289,30 +323,32 @@ def main():
         # Add save options
         if args.save_all:
             qchem_cmd += '-save '
+
         # Add MPI options
         if args.parallel_type == 'openmpi':
-            f.write(f'export MPI_THREADS={cpus}\n')
-            qchem_cmd += f'-mpi -np {qchem_processors} '
             if cpus > 1:
-                qchem_cmd += f'-nt {cpus} '
-        elif args.parallel_type == 'hybrid':
-            f.write(f'export OMP_NUM_THREADS={cpus}\n')
-            f.write(f'export MPI_THREADS=1\n')
-            qchem_cmd += f'-mpi -np {qchem_processors} -nt {cpus} '
+                f.write(f'export OMP_NUM_THREADS={cpus}\n')
+                qchem_cmd += f'-mpi -np {qchem_processors} -nt {cpus} '
+            else:
+                qchem_cmd += f'-mpi -np {qchem_processors} '
         elif args.parallel_type == 'openmp':
-            f.write(f'export OMP_NUM_THREADS={cpus}\n')
-            qchem_cmd += f'-nt {cpus} '
+            if cpus > 1:
+                f.write(f'export OMP_NUM_THREADS={cpus}\n')
+                qchem_cmd += f'-nt {cpus} '
+            else:
+                pass  # Single-threaded, no need to set -nt
 
         # Add input and output files
         qchem_cmd += f'{input_file} {output_file} '
 
         if not args.scratch:
-            qchem_cmd += f'"$QCSCRATCH_DIR"'
-            #qchem_cmd += f'test'
+            qchem_cmd += f'$scrname'
+
+        f.write(f'echo $PWD\n')
         # Run Q-Chem command
         f.write(f'{qchem_cmd} || {{ echo "Warning: Q-Chem execution might have failed."; }}\n')
 
-        f.write('\n')
+        f.write('\n# Record end time\n')
         f.write('end_time=$(date +%s)\n')
         f.write('elapsed=$((end_time - start_time))\n')
         f.write('echo "Q-Chem job finished at $(date)"\n')
@@ -321,23 +357,23 @@ def main():
         f.write('\n')
         if args.save or args.save_all:
             f.write('# Copy saved files back to original directory\n')
-            f.write('if [ -d "$QCSCRATCH/$QCSCRATCH_DIR" ]; then\n')
-            f.write(f'  cp -r "$QCSCRATCH/$QCSCRATCH_DIR" "$ORIG/{job_name}_scratch" || {{ echo "Error: Failed to copy saved files to $ORIG/{job_name}"; exit 1; }}\n')
-            f.write(f'  echo "Copied $QCSCRATCH/$QCSCRATCH_DIR to $ORIG/{job_name}"\n')
+            f.write('if [ -d "$QCSCRATCH/$scrname" ]; then\n')
+            f.write(f'  cp -r "$QCSCRATCH/$scrname" "$ORIG/{job_name}_scratch" || '
+                    '{ echo "Error: Failed to copy saved files"; exit 1; }\n')
+            f.write(f'  echo "Copied $QCSCRATCH/$scrname to $ORIG/{job_name}_scratch"\n')
             f.write('fi\n')
 
         # Clean up scratch directory
         if not args.save_scratch:
-            f.write('\n')
-            f.write('# Clean up scratch directory\n')
-            f.write('rm -rf "$QCSCRATCH/$QCSCRATCH_DIR" || { echo "Warning: Failed to remove scratch directory $QCSCRATCH_DIR"; }\n')
+            f.write('\n# Clean up scratch directory\n')
+            f.write('rm -rf "$QCSCRATCH/$scrname" || '
+                    '{ echo "Warning: Failed to remove scratch directory"; }\n')
         else:
-            f.write('echo "Not deleting scratch directory $QCSCRATCH_DIR due to --save-scratch option"\n')
+            f.write('echo "Not deleting scratch directory due to --save-scratch option"\n')
 
     if args.dryrun:
         print(f"Dry run: SLURM script written to {slurm_script}")
     else:
-
         # Submit the job
         cmd = ['sbatch', slurm_script]
         try:
@@ -351,16 +387,16 @@ def main():
             if job_id:
                 print(f'Submitted job {job_id}')
             else:
-                print('Failed to parse job ID from sbatch output', file=sys.stderr)
+                print('Error: Failed to parse job ID from sbatch output.', file=sys.stderr)
                 sys.exit(1)
         except subprocess.CalledProcessError as e:
-            print(f'Error submitting job: {e.stderr}', file=sys.stderr)
+            print(f"Error: Failed to submit job. sbatch returned an error:\n{e.stderr}", file=sys.stderr)
             sys.exit(1)
 
         if not args.save_slurm:
             # Clean up the SLURM script
             os.remove(slurm_script)
-       
+
 
 if __name__ == '__main__':
     main()
