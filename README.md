@@ -4,234 +4,139 @@
 [![GitHub top language](https://img.shields.io/github/languages/top/Markus-G-S-Weiss/qqchem.svg)]()
 
 *Created by Markus G. S. Weiss on 2024-10-24.*
-*Last updated: 2025-03-07*
+*Last updated: 2025-09-27*
 
-qqchem is a lightweight Python tool that streamlines the process of submitting Q-Chem quantum chemistry calculations to SLURM job schedulers with intelligent resource allocation and job management. It automatically detects and configures itself based on the cluster environment it's running in.
+A Python tool for submitting Q-Chem quantum chemistry calculations to SLURM schedulers with flexible resource allocation and automatic cluster detection.
 
 ## Features
 
-- Automatically detects and adjusts `mem_total` values in Q-Chem input files.
-- Intelligently maps CPU and memory allocation between Q-Chem and SLURM.
-- Smart memory management with adjustable `mem_total` settings.
-- Configurable scratch directory management.
-- Support for multiple Q-Chem versions (6.2.1, 6.2.2, 6.3.0).
-- Automatic cluster detection with cluster-specific configurations.
-- Multi-cluster support with optimized defaults for each environment.
-- Dry-run capability for testing job submission scripts.
-- Comprehensive error checking and validation.
-- Cross-version compatibility with different Q-Chem installations.
+- Automatic mem_total value detection and adjustment
+- Flexible resource allocation (OpenMP/OpenMPI parallelization)
+- Memory per CPU override capability
+- Multi-cluster support with automatic detection
+- Support for multiple Q-Chem versions (6.2.1, 6.2.2, 6.3.0)
+- Scratch directory management
+- Dry-run capability
 
-## Programs Included
+## Installation
 
-qqchem provides a single command-line executable with extensive configuration options:
-- **Job Submission**: Generates and submits tailored SLURM scripts for Q-Chem jobs.
-- **Input File Modification**: Automatically adjusts mem_total and parallelization settings.
-- **Resource Management**: Optimizes computational resource allocation.
+```bash
+git clone https://github.com/Markus-G-S-Weiss/qqchem.git
+chmod +x qqchem/qqchem
+```
 
-## Installation Instructions
+### Configuration
 
-### Requirements
-
-- Python 3.6 or later.
-- Access to a SLURM-managed HPC cluster.
-- Q-Chem quantum chemistry package installed on the cluster.
-
-### Installation
-
-1. Clone the repository:
-
-   ```
-   git clone https://github.com/Markus-G-S-Weiss/qqchem.git
-   ```
-
-2. Make the script executable:
-
-   ```
-   chmod +x qqchem/qqchem
-   ```
-
-3. Add to your PATH (optional):
-
-   ```
-   # Add to ~/.bashrc or ~/.bash_profile
-   export PATH=$PATH:/path/to/qqchem
-   ```
-
-### Customizing Cluster and Q-Chem Configurations
-
-Before using qqchem, you may need to adjust the cluster configurations and Q-Chem installation paths in the script. Open the `qqchem` file in a text editor and modify the `CLUSTER_CONFIGS` dictionary near the top of the file:
+Edit the `CLUSTER_CONFIGS` dictionary in the script to match your cluster setup:
 
 ```python
 CLUSTER_CONFIGS = {
     "g2": {
-        "default_partition": "sterling",
-        "mem_per_cpu": 4000,  # MB
-        "default_time": "7-00:00:00",  # 7 days
+        "default_partition": "sterling",      # Default SLURM partition
+        "mem_per_cpu": 4000,                 # Default memory per CPU (MB)
+        "default_time": "7-00:00:00",        # Default walltime
+        "scratch_base_dir": "/scratch/ganymede2/$USER",  # Scratch directory base
         "exclude_nodes": {
-            "sterling": ["g-07-02"],  # GPU node(s) to exclude for sterling partition
+            "sterling": ["g-07-02"],         # Nodes to exclude per partition
         },
         "qchem_versions": {
             '6.3.0': {
                 'module_loads': ['module load qchem/6.3'],
-                'qcsetup_file': '',
-                'environment': [],
-                'mpi_support': True,
-                'mpi_modules': ['gnu12/12.3.0', 'openmpi4/4.1.6'],
+                'qcsetup_file': '',           # Path to qcsetup file if needed
+                'environment': [],            # Additional environment variables
+                'mpi_support': True,          # MPI support flag
+                'mpi_modules': ['gnu12/12.3.0', 'openmpi4/4.1.6'],  # MPI modules
             },
-            # Add more versions as needed
         }
-    },
-    # Add configurations for your other clusters if needed
+    }
 }
 ```
 
-For each cluster configuration, you can customize:
-- Default partition to use
-- Memory allocation per CPU
-- Default walltime
-- Nodes to exclude for specific partitions
-- Q-Chem versions with their module loads, environment setup, and MPI support
+For each cluster, customize:
+- **Partition and timing**: Default partition name and walltime limits
+- **Memory allocation**: Default memory per CPU for resource calculations
+- **Scratch handling**: Base directory where temporary files are stored
+- **Node management**: Exclude problematic nodes (e.g., GPU nodes for CPU jobs)
+- **Q-Chem versions**: Available versions with required modules, environment setup, and MPI support
 
 ### Cluster Detection
 
-The script automatically detects which cluster it's running on through:
+The script automatically detects which cluster it's running on through a 3-step process:
 
-1. **Environment variable**: You can explicitly set the cluster by defining the `CLUSTER_NAME` environment variable:
-   ```bash
-   export CLUSTER_NAME=g2
-   ```
+1. **Environment variable**: Set explicitly with `export CLUSTER_NAME=g2`
+2. **SLURM config**: Auto-detects from `scontrol show config` output
+3. **Default fallback**: Uses g2 configuration if detection fails
 
-2. **SLURM configuration**: If the environment variable is not set, qqchem will try to detect the cluster name from SLURM's configuration using `scontrol show config`.
-
-3. **Default fallback**: If neither method works, it falls back to a default cluster (g2).
-
-You can also customize the mapping between SLURM's cluster names and your configuration keys by modifying the `cluster_mapping` dictionary in the `detect_cluster` function:
+Customize the cluster name mapping in the `detect_cluster` function:
 
 ```python
 cluster_mapping = {
-    'g2': 'g2',
+    'g2': 'g2',           # Maps SLURM cluster name to config key
     'juno': 'juno',
-    # Add your custom mappings here
+    'your_cluster': 'g2', # Map your cluster name to existing config
 }
 ```
 
-### Custom Q-Chem Installations
-
-For custom Q-Chem installations, use the `modqchem` version option along with the `--qcsetup` parameter to specify the path to your qcsetup file:
-
-```bash
-qqchem calculation.inp --version modqchem --qcsetup /path/to/your/qcsetup
-```
+This mapping connects your SLURM cluster names to the configuration keys in `CLUSTER_CONFIGS`. If your cluster has a different name in SLURM, you can map it to an appropriate configuration.
 
 ## Usage
 
-Run the executable with the following syntax:
+```
+qqchem [options] input_file
+```
 
-   ```
-   qqchem [options] input_file
-   ```
+### Options
 
-**Common Options:**
+- `-c, --cpus NUM`: CPUs per task (default: 1)
+- `-p, --parallel NUM`: Number of MPI processes
+- `-M, --mem-per-cpu MB`: Memory per CPU in MB
+- `-m, --memory MB`: Set mem_total value in Q-Chem input
+- `-P, --parallel-type TYPE`: openmp or openmpi (default: openmp)
+- `-t, --time TIME`: Wall time
+- `-q, --partition PART`: SLURM partition
+- `-v, --version VER`: Q-Chem version (default: 6.2.1)
+- `-d, --dryrun`: Create script without submitting
+- `--save-scratch`: Preserve scratch directory
 
-- `-c, --cpus NUM`: Number of CPUs per task (threads)
-- `-p, --parallel NUM`: Number of MPI processes for Q-Chem
-- `-m, --memory MB`: Set or overwrite the mem_total value (in MB, default: 2000)
-- `-t, --time TIME`: Wall time in SLURM format (default depends on cluster, e.g., 7 days for g2)
-- `-q, --partition PART`: SLURM partition name (default depends on cluster, e.g., sterling for g2)
-- `-v, --version VER`: Q-Chem version to use (default: 6.2.1)
-- `-P, --parallel-type TYPE`: Choose openmp or openmpi (default: openmp)
-- `-d, --dryrun`: Create the submission script without running it
-- `--save-scratch`: Preserve scratch directory after job completion
-- `--save`: Save essential files from scratch directory
-- `-f, --save-all`: Save all files from scratch directory
+**Less Common Options**
+- `-n, --name NAME`: Custom job name
+- `-o, --output FILE`: Custom output file
+- `-e, --error FILE`: Custom error file
+- `-s, --scratch DIR`: Custom scratch directory
+- `-N, --node NODE`: Specific compute node
+- `-x, --exclude NODES`: Exclude nodes (comma-separated)
+- `-F, --force`: Proceed despite mismatches
+- `-k, --save-slurm`: Keep SLURM script
+- `-f, --save-all`: Copy all scratch files back
+- `--qcsetup PATH`: Path to custom qcsetup file
 
-## Example Usage
+### Examples
 
-To submit a basic Q-Chem job:
+```bash
+# Basic submission
+qqchem calculation.inp
 
-   ```
-   qqchem calculation.inp
-   ```
+# OpenMP with 8 threads
+qqchem calculation.inp -c 8
 
-To use OpenMP with 8 threads:
+# OpenMPI with 4 processes and 2 CPUs each
+qqchem calculation.inp -P openmpi -p 4 -c 2
 
-   ```
-   qqchem calculation.inp -c 8
-   ```
+# Custom memory allocation
+qqchem calculation.inp --mem-per-cpu 8000
 
-To use OpenMPI with 4 processes and 2 CPUs each:
+# Test script generation without submitting
+qqchem calculation.inp --dryrun
 
-   ```
-   qqchem calculation.inp -P openmpi -p 4 -c 2
-   ```
+# High-memory calculation with scratch preservation
+qqchem calculation.inp --memory 12000 --mem-per-cpu 16000 --save-scratch
 
-To specify memory and create submission script only:
+# Custom Q-Chem installation
+qqchem calculation.inp --version modqchem --qcsetup /opt/qchem/qcsetup
+```
 
-   ```
-   qqchem calculation.inp -m 8000 --dryrun
-   ```
+**Note:** For OpenMPI mode, total CPUs = MPI processes × CPUs per process
 
-To use a custom Q-Chem installation:
-
-   ```
-   qqchem calculation.inp --version modqchem --qcsetup /opt/qchem/qcsetup
-   ```
-
-## Parallelization
-
-qqchem supports two parallelization modes:
-
-### OpenMP Mode (default)
-- Uses threading for parallel execution within a single node
-- Specify threads with `-c/--cpus`
-- Example: `qqchem calculation.inp -c 8` (8 OpenMP threads)
-
-### OpenMPI Mode
-- Uses MPI processes for parallel execution
-- Can span multiple nodes if supported
-- Specify processes with `-p/--parallel` and CPUs per process with `-c/--cpus`
-- Example: `qqchem calculation.inp -P openmpi -p 4 -c 2` (4 MPI processes, 2 CPUs each)
-
-## Advanced Options
-
-- `-n, --name NAME`: Specify custom job name
-- `-o, --output FILE`: Custom output file name
-- `-e, --error FILE`: Custom error file name
-- `-s, --scratch DIR`: Specify custom scratch directory name
-- `-N, --node NODE`: Request specific compute node
-- `-x, --exclude NODES`: Exclude specific nodes (comma-separated)
-- `-F, --force`: Proceed despite resource mismatches
-- `-k, --save-slurm`: Keep SLURM script after submission
-- `--qcsetup PATH`: Path to custom qcsetup file (for modqchem version)
-
-## Memory Management
-
-qqchem automatically validates memory settings to ensure compatibility between Q-Chem and SLURM based on cluster configuration:
-
-- **OpenMP Mode**: Total SLURM memory = CPUs × cluster_mem_per_cpu
-- **OpenMPI Mode**: Total SLURM memory = MPI processes × CPUs per process × cluster_mem_per_cpu
-
-Memory per CPU varies by cluster (e.g., 4000 MB for g2, 3000 MB for juno). The script checks that any `mem_total` value in your Q-Chem input doesn't exceed the total SLURM memory allocation. Use `--force` to override these safety checks if needed.
-
-## Scratch Directory Handling
-
-The script handles scratch directories in the following way:
-
-1. It tries to use the cluster-specific scratch directory defined in `CLUSTER_CONFIGS["cluster_name"]["scratch_base_dir"]`
-2. If this directory doesn't exist or can't be created (e.g., due to permission issues):
-   - An error message is displayed
-   - The job is terminated with an exit code of 1
-   
-This approach ensures that jobs only run when a proper scratch directory is available, preventing potential issues with disk space in the working directory. Make sure that the scratch directory specified in the cluster configuration exists and is writable by the user.
-
-## Version Management
-
-qqchem supports multiple Q-Chem versions configured per cluster:
-
-- **Predefined versions**: Specified in each cluster's `qchem_versions` dictionary
-- **Custom installations**: Use `--version modqchem --qcsetup /path/to/qcsetup`
-
-The script automatically loads the required modules and sets up the environment for each version, including MPI support when available.
 
 ## License
 
