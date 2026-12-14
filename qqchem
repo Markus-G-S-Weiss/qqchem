@@ -1,269 +1,325 @@
 #!/usr/bin/env python3
 """
-This script submits Q-Chem jobs to a SLURM scheduler.
+This script submits Q-Chem jobs to a Slurm or PBS (Torque) scheduler.
 
-It parses the Q-Chem input file, adjusts settings as specified,
-generates a SLURM script, and submits the job.
+It reads the Q-Chem input file, sets mem_total in it as the flags ask, checks what the job asks for against what
+Q-Chem will use, generates a job script and submits it. Q-Chem runs from the input's folder and keeps its own
+scratch: the job gives it a scratch directory of its own as QCSCRATCH and removes that directory after the run.
+<name>.out holds Q-Chem's output and <name>.err the job's record. A new run of an input replaces the files of the
+earlier one; with --keep-attempts the earlier run goes into attempt-<name>-<date>/ first.
 
 Usage:
-    qqchem [options] input_file
+    qqchem [options] input_file [input_file ...]
+    qqchem [options] --list FILE
 
 Author:
     Markus G. S. Weiss
 Date:
-    2025-09-27
+    2026-12-04
 """
 
 import argparse
-from os import environ
+import configparser
+import fnmatch
+import math
+import os
 import re
+import shlex
 import subprocess
 import sys
-from pathlib import Path
+from collections import OrderedDict, namedtuple
 
-# Define cluster-specific configurations
-CLUSTER_CONFIGS = {
-    "g2": {
-        "default_partition": "sterling",
-        "mem_per_cpu": 4000,  # MB
-        "default_time": "7-00:00:00",  # 7 days
-        "scratch_base_dir": "/scratch/ganymede2/$USER",  # Base directory for scratch files
-        "exclude_nodes": {
-            "sterling": ["g-07-02"],  # GPU node(s) to exclude for sterling partition
-            # Add other partitions here if needed
-        },
-        "qchem_versions": {
-            '6.3.0': {
-                'module_loads': ['module load qchem/6.3'],
-                'qcsetup_file': '',  # Specify if needed
-                'environment': [],  # No additional environment variables needed
-                'mpi_support': True,  # Does this version support MPI?
-                'mpi_modules': ['gnu12/12.3.0', 'openmpi4/4.1.6'],  # Modules needed for MPI
-            },
-            '6.2.1': {
-                'module_loads': ['module load qchem/6.2.1'],
-                'qcsetup_file': '',  # Specify if needed
-                'environment': [],  # No additional environment variables needed
-                'mpi_support': True,  # Does this version support MPI?
-                'mpi_modules': ['gnu12/12.3.0', 'openmpi4/4.1.6'],  # Modules needed for MPI
-            },
-            # Add more versions as needed for G2
-        }
-    },
-    "juno": {
-        "default_partition": "normal",
-        "mem_per_cpu": 3000,  # MB
-        "default_time": "2-00:00:00",  # 2 days
-        "scratch_base_dir": "/scratch/juno/$USER",  # Base directory for scratch files
-        "exclude_nodes": {},  # No default exclusions for juno
-        "qchem_versions": {
-            '6.3.0': {
-                'module_loads': ['module load qchem/6.3'],
-                'qcsetup_file': '',  # Specify if needed
-                'environment': [],  # No additional environment variables needed
-                'mpi_support': True,  # Does this version support MPI?
-                'mpi_modules': ['gnu12/12.3.0', 'openmpi4/4.1.6'],  # Modules needed for MPI
-            },
-            '6.2.2': {
-                'module_loads': ['module load qchem/6.2.2'],
-                'qcsetup_file': '',
-                'environment': [],
-                'mpi_support': True,
-                'mpi_modules': ['gnu12/12.3.0', 'openmpi4/4.1.6'],
-            },
-            '6.2.1': {
-                'module_loads': ['module load intel/2025.0'],
-                'qcsetup_file': '',
-                'environment': [
-                    'export QC=/groups/sterling/software-tools/qchem/qchem6211-intel-static',
-                    'export QCAUX=/groups/sterling/software-tools/qchem/qcaux',
-                    'export QCSCRATCH=/home/$USER/qcscratch',
-                    'export QCRSH=ssh',
-                    'export QCMPI=openmpi',
-                    'export PATH=$PATH:$QC/bin:$QC/bin/perl'
-                ],
-                'mpi_support': True,
-                'mpi_modules': ['intel-oneapi-mpi/2021.9.0'],  # Different MPI for Intel build
-            },
-            # Add more versions as needed for Juno
-        }
-    }
+VERSION = "2.0.0"
+
+# Settings. A flag wins over QQCHEM_<KEY> in the environment, which wins over ~/.config/qqchem/config, which wins
+# over qqchem.conf beside this script, which wins over these defaults.
+DEFAULTS = {
+    "scheduler": "slurm",                                 # slurm or pbs
+    "version": "default",                                 # the Q-Chem build (-v)
+    "qcsetup": "",                                        # a setup file in place of a build (--qcsetup)
+    "partition": "",                                      # partition, or PBS queue (-q); empty: the scheduler's
+    "partitions": "",                                     # NAME:CORES or NAME:CORES:MEMORY of a node, to refuse more
+    "parallel": "1",                                      # MPI processes (-p)
+    "cpus": "1",                                          # CPUs per process (-c): Q-Chem's OpenMP threads
+    "mem_per_cpu": "",                                    # memory per CPU (-M), MB or e.g. 4G; empty: none requested
+    "walltime": "",                                       # wall time (-t), in Slurm's format
+    "nodename": "",                                       # node to run on (-N)
+    "exclude": "",                                        # nodes to exclude (-x), Slurm only
+    "scratch": "/tmp/$USER/qqchem-$JOB_ID",               # scratch per job; <scratch>/<name> is an input's QCSCRATCH
+    "batch": "1",                                         # inputs per array task (--batch)
+    "throttle": "",                                       # array tasks running at once (--throttle)
+    "array_max": "1000",                                  # array tasks per job before a list is split
+    "time_command": "/usr/bin/time",                      # GNU time, for the peak memory; empty: none
+    "sbatch": "sbatch",                                   # the commands that submit
+    "qsub": "qsub",
 }
+# Keys of a [build NAME] section, and the values of a build no config file names. A build section also takes
+# 'export NAME = VALUE' lines: environment variables of the job, set in the order of the file.
+BUILD_DEFAULTS = {
+    "qchem": "qchem",                                     # the Q-Chem command, found once the environment is set
+    "modules": "",                                        # modules to load
+    "mpi_modules": "",                                    # modules to load for a run with MPI processes
+    "qcsetup": "",                                        # a setup file the job sources after modules and variables
+    "label": "",                                          # for the record; empty: the build's name
+}
+# Settings that the flag of the same name sets
+FLAG_SETTINGS = ("parallel", "cpus", "mem_per_cpu", "walltime", "partition", "nodename", "version", "qcsetup",
+                 "batch", "throttle", "scratch")
+
+Build = namedtuple("Build", "name qchem modules mpi_modules qcsetup label exports")  # a Q-Chem build
+Resources = namedtuple("Resources", "processes threads mem_per_cpu")  # what a job asks the scheduler for
+Job = namedtuple("Job", "script name record log resources input array")  # a job: one input, or a job array
+Array = namedtuple("Array", "tasks_file offset batch range")          # the tasks of a job array
 
 
-def parse_arguments():
+class SubmissionError(Exception):
+    """A setting or an input qqchem cannot use; the message says which and why."""
+
+
+def parse_arguments(argv):
     """
     Parse command-line arguments.
+
+    Args:
+        argv (list): The command line without the program name.
 
     Returns:
         argparse.Namespace: Parsed command-line arguments.
     """
-    # Detect cluster for setting defaults
-    cluster_name, cluster_config = detect_cluster()
-    default_partition = cluster_config["default_partition"]
-    default_time = cluster_config["default_time"]
-    
-    parser = argparse.ArgumentParser(description='Submit Q-Chem job to SLURM')
-    parser.add_argument('input_file', help='Q-Chem input file')
+    parser = argparse.ArgumentParser(
+        prog="qqchem", description="Submit Q-Chem jobs to Slurm or PBS",
+        epilog="Settings: flags, else QQCHEM_<KEY> in the environment, else ~/.config/qqchem/config, else "
+               "qqchem.conf beside this script. --show-config prints what a run would use.")
+    parser.add_argument("inputs", nargs="*", metavar="input_file", help="Q-Chem input file")
 
-    # Optional arguments
-    parser.add_argument(
-        '-c', '--cpus', type=int, 
-        help='Number of CPUs per task (threads)'
-    )
-    parser.add_argument(
-        '-p', '--parallel', type=int, 
-        help='Number of MPI processes to run Q-Chem with'
-    )
-    parser.add_argument(
-        '-m', '--memory', type=int, 
-        help='Set or overwrite the mem_total value in Q-Chem input file (default: 2000) (in MB)'
-    )
-    parser.add_argument(
-        '-M', '--mem-per-cpu', type=int,
-        help='Memory per CPU in MB (default: cluster-specific value)'
-    )
-    parser.add_argument(
-        '-t', '--time', dest='walltime', default=default_time, 
-        help=f'Wall time in SLURM format (default: {default_time})'
-    )
-    parser.add_argument(
-        '--partition', '-q', default=default_partition, 
-        help=f'Partition name (default: {default_partition})'
-    )
-    parser.add_argument(
-        '--name', '-n', dest='job_name', 
-        help='Specifies the name of the job (default: input file name)'
-    )
-    parser.add_argument(
-        '--output', '-o', 
-        help='Output file name (default: input file with .out extension)'
-    )
-    parser.add_argument(
-        '--error', '-e', 
-        help='Error file name (default: input file with .err extension)'
-    )
-    parser.add_argument(
-        '--scratch', '-s', type=str, 
-        help='Specify scratch directory name (default: unique name generated under base scratch directory)'
-    )
-    parser.add_argument(
-        '--dryrun', '-d', action='store_true', default=False, 
-        help='Just creates the script file rather than running it'
-    )
-    parser.add_argument(
-        '--save-scratch', action='store_true', 
-        help='Do not delete the scratch directory after completion'
-        )
-    parser.add_argument(
-        '--node', '-N', dest='nodename', 
-        help='Node to submit the job to'
-    )
-    parser.add_argument(
-        '--exclude', '-x', 
-        help='Nodes to exclude (comma-separated list)'
-    )
-    parser.add_argument(
-        '--force', '-F', action='store_true', 
-        help='Proceed even if there are mismatches between specified and input file values'
-    )
-    parser.add_argument(
-        '--version', '-v', type=str, default='6.2.1', 
-        help='Q-Chem version to use (e.g., 6.2.1, modqchem) (default: 6.2.1)'
-    )
-    parser.add_argument(
-        '--qcsetup', type=str, 
-        help='Path to custom qcsetup file (required if version is "modqchem")'
-    )
-    parser.add_argument(
-        '--parallel-type', '-P', type=str, choices=['openmp', 'openmpi'], default='openmp', 
-        help='Choose openmp or openmpi (default: openmp)'
-    )
-    parser.add_argument(
-        '--save', action='store_true', 
-        help='Save essential files with optional savename (default savename is job name)'
-    )
-    parser.add_argument(
-        '--save-all', '-f', action='store_true', 
-        help='Save all files with optional savename (default savename is job name)'
-    )
-    parser.add_argument(
-        '--save-slurm', '-k', action='store_true', 
-        help='Do not remove SLURM script from current directory'
-    )
+    group = parser.add_argument_group("resources")
+    group.add_argument("-c", "--cpus", type=int, help="Number of CPUs per task (threads) (default: config, else 1)")
+    group.add_argument("-p", "--parallel", type=int,
+                       help="Number of MPI processes to run Q-Chem with (default: config, else 1)")
+    group.add_argument("-P", "--parallel-type", choices=["openmp", "openmpi"],
+                       help="Kind of parallel run, which must agree with -p: openmp (one process, -c threads) or "
+                            "openmpi (-p MPI processes) (default: openmpi with -p above 1, else openmp)")
+    group.add_argument("-m", "--memory",
+                       help="Set or overwrite the mem_total value in Q-Chem input file, in MB, or e.g. 32G")
+    group.add_argument("-M", "--mem-per-cpu", help="Memory per CPU in MB, or e.g. 4G (default: config)")
+    group.add_argument("-t", "--time", dest="walltime",
+                       help="Wall time in Slurm format: 30 (minutes), 12:00:00, 2-00:00:00 (default: config)")
+    group.add_argument("-q", "--partition", "--queue", dest="partition",
+                       help="Partition name, or PBS queue (default: config)")
+    group.add_argument("-N", "--node", dest="nodename", help="Node to submit the job to")
+    group.add_argument("-x", "--exclude", help="Nodes to exclude (comma-separated list), added to the config's")
+    group.add_argument("-v", "--version",
+                       help="Q-Chem version to use: a [build NAME] of the config (default: config)")
+    group.add_argument("--qcsetup",
+                       help="Path to a qcsetup file that sets Q-Chem up; the job sources it and uses no build of the "
+                            "config")
 
-    args = parser.parse_args()
-    return args, cluster_name
+    group = parser.add_argument_group("many inputs")
+    group.add_argument("--list", help="File of Q-Chem inputs, one per line: they run as one job array")
+    group.add_argument("--batch", type=int, help="Inputs per array task, run one after another (default: 1)")
+    group.add_argument("--throttle", type=int, help="Array tasks running at once")
+
+    group = parser.add_argument_group("files")
+    group.add_argument("-n", "--name", dest="job_name",
+                       help="Specifies the name of the job (default: input file name, or list name)")
+    group.add_argument("-o", "--output", help="Output file name (default: input file with .out extension)")
+    group.add_argument("-e", "--error", help="File name of the job's record (default: input file with .err extension)")
+    group.add_argument("-s", "--scratch",
+                       help="Scratch directory; $USER and $JOB_ID are the job's; <scratch>/<name> is an input's "
+                            "QCSCRATCH (default: config)")
+    group.add_argument("--save", action="store_true",
+                       help="Save essential files of Q-Chem's scratch: they come back as <name>_scratch/")
+    group.add_argument("-f", "--save-all", action="store_true",
+                       help="Save all files of Q-Chem's scratch (qchem -save): they come back as <name>_scratch/")
+    group.add_argument("--save-scratch", action="store_true",
+                       help="Do not delete the scratch directory after completion")
+    group.add_argument("-a", "--keep-attempts", action="store_true",
+                       help="Keep an earlier run of the input, known by its output file: its output, its record and "
+                            "the files it copied back go into attempt-<name>-<date>/ (default: the new run "
+                            "replaces them)")
+
+    group = parser.add_argument_group("submission")
+    group.add_argument("-d", "--dryrun", action="store_true",
+                       help="Just creates the script file rather than running it")
+    group.add_argument("-k", "--save-script", "--save-slurm", "--save-pbs", dest="save_script", action="store_true",
+                       help="Do not remove the job script after submitting")
+    group.add_argument("-F", "--force", action="store_true",
+                       help="Proceed even if the job asks for more than a node of the partition holds")
+    group.add_argument("--show-config", action="store_true",
+                       help="Print the settings in force and the files they came from, and exit")
+
+    args = parser.parse_args(argv)
+    if args.list and args.inputs:
+        parser.error("give input files or --list, not both")
+    if not (args.list or args.inputs or args.show_config):
+        parser.error("no input: give a Q-Chem input file, or --list FILE")
+    if (args.output or args.error) and (args.list or len(args.inputs) > 1):
+        parser.error("--output and --error name the files of one input")
+    if args.job_name and not args.list and len(args.inputs) > 1:
+        parser.error("--name names one job: one input, or --list")
+    return args
 
 
-def detect_cluster():
+def read_config_file(path, names):
     """
-    Detect which cluster the script is running on.
-    
-    Detection hierarchy:
-    1. CLUSTER_NAME environment variable
-    2. SLURM's ClusterName configuration
-    3. Fall back to default (g2)
-    
-    When determined via scontrol, exports CLUSTER_NAME to environment.
-    
+    Read what a config file sets on this machine.
+
+    [qqchem] holds the settings and [host PATTERN] the ones for the machines whose name matches the glob; a host
+    section wins. [build NAME] is a Q-Chem build; [build NAME PATTERN] is a build, or what differs in it, on the
+    machines whose name matches.
+
+    Args:
+        path (str): The config file.
+        names (list): The names of this machine.
+
     Returns:
-        tuple: (cluster_name, cluster_config)
-    """    
-    # Mapping of possible SLURM cluster names to our config keys
-    cluster_mapping = {
-        'g2': 'g2',
-        'juno': 'juno',
-        # Add more mappings if SLURM cluster names differ from config keys
-    }
-    
-    # Step 1: Check environment variable first
-    env_cluster_name = environ.get("CLUSTER_NAME", "").lower()
-    if env_cluster_name:
-        # Apply mapping if needed
-        mapped_name = cluster_mapping.get(env_cluster_name, env_cluster_name)
-        if mapped_name in CLUSTER_CONFIGS:
-            return mapped_name, CLUSTER_CONFIGS[mapped_name]
-        else:
-            print(f"Warning: Environment variable CLUSTER_NAME='{env_cluster_name}' doesn't match any known cluster", 
-                  file=sys.stderr)
-    
-    # Step 2: Try SLURM config if environment variable not set or invalid
+        tuple: (dict of settings, {build name: its keys in the order of the file})
+
+    Raises:
+        SubmissionError: If the file cannot be read as a config file, or has a section of another kind.
+    """
+    parser = configparser.ConfigParser(interpolation=None, strict=False, delimiters=("=",))
+    parser.optionxform = str  # the name of an 'export NAME = VALUE' line stays as written
     try:
-        result = subprocess.run(
-            ['scontrol', 'show', 'config'], 
-            stdout=subprocess.PIPE, 
-            stderr=subprocess.PIPE,
-            text=True,
-            check=True,
-            timeout=5
-        )
-        
-        # Find ClusterName in output
-        for line in result.stdout.split('\n'):
-            if line.strip().startswith('ClusterName'):
-                slurm_cluster_name = line.split('=')[1].strip().lower()
-                # Map the detected name
-                mapped_name = cluster_mapping.get(slurm_cluster_name, slurm_cluster_name)
-                
-                if mapped_name in CLUSTER_CONFIGS:
-                    # Set the environment variable for this process
-                    environ["CLUSTER_NAME"] = mapped_name
-                    print(f"Detected SLURM cluster: {slurm_cluster_name} -> mapped to: {mapped_name}", file=sys.stderr)
-                    print(f"# For future runs, you can set: export CLUSTER_NAME={mapped_name}", file=sys.stderr)
-                    return mapped_name, CLUSTER_CONFIGS[mapped_name]
-                else:
-                    print(f"Warning: Detected SLURM cluster '{slurm_cluster_name}' doesn't map to a known configuration", 
-                          file=sys.stderr)
-                
-                break  # Exit loop after finding ClusterName line
-                
-    except (subprocess.SubprocessError, IndexError, TimeoutError) as e:
-        print(f"Warning: Could not determine cluster from SLURM config: {e}", file=sys.stderr)
-    
-    # Step 3: Fallback to default
-    print("Warning: Using default G2 cluster settings", file=sys.stderr)
-    return "g2", CLUSTER_CONFIGS["g2"]
+        parser.read(path)
+    except configparser.Error as error:
+        raise SubmissionError(f"cannot read {path}: {error}")
+
+    def key_name(key):
+        words = key.split()
+        if len(words) == 2 and words[0].lower() == "export":
+            return "export " + words[1]
+        return key.lower().replace("-", "_")
+
+    def on_this_machine(pattern):
+        return any(fnmatch.fnmatch(name, pattern) for name in names)
+
+    settings, host_settings, builds = {}, {}, {}
+    for section in parser.sections():
+        kind, rest = section.split()[0].lower(), section.split()[1:]
+        values = OrderedDict((key_name(key), value) for key, value in parser[section].items())
+        if kind == "qqchem" and not rest:
+            settings.update(values)
+        elif kind == "host" and len(rest) == 1:
+            if on_this_machine(rest[0]):
+                host_settings.update(values)
+        elif kind == "build" and len(rest) in (1, 2):
+            if len(rest) == 1 or on_this_machine(rest[1]):
+                builds.setdefault(rest[0], OrderedDict()).update(values)
+        else:
+            raise SubmissionError(f"{path}: [{section}] is neither [qqchem], [host PATTERN], [build NAME] nor "
+                                  f"[build NAME PATTERN]")
+    settings.update(host_settings)
+    return settings, builds
+
+
+def load_settings(args, script_dir, environ=None, hostname=None):
+    """
+    Load the settings in force: the defaults, then qqchem.conf beside the script, then the user's config, then
+    QQCHEM_<KEY> in the environment, then the flags; the later one wins.
+
+    Args:
+        args (argparse.Namespace): Parsed command-line arguments.
+        script_dir (str): The folder of the script.
+        environ (dict): The environment (default: os.environ).
+        hostname (str): The machine's host name (default: this machine's).
+
+    Returns:
+        tuple: (dict of settings, {build name: its keys}, list of the config files read)
+
+    Raises:
+        SubmissionError: If a config file sets a key qqchem does not know.
+    """
+    environ = os.environ if environ is None else environ
+    hostname = hostname or os.uname().nodename
+    # A PATTERN of the config is matched against the host name, $CLUSTER_NAME and, inside a Slurm job, the cluster
+    names = [name for name in (hostname, hostname.split(".")[0], environ.get("CLUSTER_NAME"),
+                               environ.get("SLURM_CLUSTER_NAME")) if name]
+    config_home = environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+
+    settings, builds, sources = dict(DEFAULTS), {}, []
+    for path in (os.path.join(script_dir, "qqchem.conf"), os.path.join(config_home, "qqchem", "config")):
+        if not os.path.isfile(path):
+            continue
+        found, found_builds = read_config_file(path, names)
+        unknown = set(found) - set(DEFAULTS)
+        if unknown:
+            raise SubmissionError(f"{path}: unknown keys {', '.join(sorted(unknown))}")
+        settings.update(found)
+        for name, values in found_builds.items():
+            builds.setdefault(name, OrderedDict()).update(values)
+        sources.append(path)
+    for key in DEFAULTS:
+        if "QQCHEM_" + key.upper() in environ:
+            settings[key] = environ["QQCHEM_" + key.upper()]
+    for key in FLAG_SETTINGS:
+        if getattr(args, key) is not None:
+            settings[key] = str(getattr(args, key))
+    if args.exclude:  # -x adds to the config's excluded nodes
+        settings["exclude"] = ",".join(filter(None, (settings["exclude"], args.exclude)))
+    return settings, builds, sources
+
+
+def show_config(settings, builds, sources):
+    """Print the settings in force, the builds of this machine and the config files they came from."""
+    print(f"qqchem {VERSION}; config files: {', '.join(sources) or 'none'}")
+    for key in sorted(settings):
+        print(f"{key:<16} {settings[key]}")
+    for name, values in sorted(builds.items()):
+        print(f"[build {name}] {', '.join(f'{key} = {value}' for key, value in values.items())}")
+
+
+def handle_version_settings(settings, builds):
+    """
+    Retrieve the Q-Chem version a job uses: the build that -v names, with the modules and the environment it needs,
+    or with --qcsetup a setup file that does all of that itself, in place of a build.
+
+    Args:
+        settings (dict): The settings in force; 'qcsetup' is --qcsetup.
+        builds (dict): {build name: its keys} from the config files.
+
+    Returns:
+        Build: The Q-Chem command, the modules to load, the setup file, the label and the environment variables.
+
+    Raises:
+        SubmissionError: If the config has no such build here, the build has a key qqchem does not know, or its
+            setup file does not exist.
+    """
+    if settings["qcsetup"]:
+        qcsetup_file = os.path.abspath(os.path.expanduser(settings["qcsetup"]))
+        print(f"Using custom qcsetup file: {qcsetup_file}; no build of the config is used", file=sys.stderr)
+        version, values = os.path.basename(qcsetup_file), {"qcsetup": qcsetup_file}
+    else:
+        version = settings["version"]
+        if version not in builds and version != "default":  # 'default' needs no section: qchem comes from PATH
+            raise SubmissionError(f"Q-Chem version '{version}' is not a [build {version}] of the config on this "
+                                  f"machine. Available versions: {', '.join(sorted(builds)) or 'none'}")
+        values = builds.get(version, {})
+    keys, exports = dict(BUILD_DEFAULTS), []
+    for key, value in values.items():
+        if key.startswith("export "):
+            if not key.split()[1].isidentifier():
+                raise SubmissionError(f"[build {version}]: '{key}' names no environment variable")
+            exports.append((key.split()[1], value.strip("\"'")))
+        elif key in keys:
+            keys[key] = value
+        else:
+            raise SubmissionError(f"[build {version}] has an unknown key: {key}")
+    qcsetup_file = os.path.expanduser(keys["qcsetup"])
+    if qcsetup_file and not os.path.isfile(qcsetup_file):
+        raise SubmissionError(f"qcsetup file '{qcsetup_file}' does not exist")
+    return Build(name=version, qchem=os.path.expanduser(keys["qchem"]),
+                 modules=keys["modules"].replace(",", " ").split(),
+                 mpi_modules=keys["mpi_modules"].replace(",", " ").split(), qcsetup=qcsetup_file,
+                 label=keys["label"] or version, exports=exports)
+
+
+def read_input_list(path):
+    """Read a list of inputs (--list): one per line, '#' comments, paths relative to the list file."""
+    base = os.path.dirname(os.path.abspath(path))
+    with open(path) as handle:
+        lines = [line.split("#")[0].strip() for line in handle]
+    return [os.path.normpath(os.path.join(base, line)) for line in lines if line]
 
 
 def read_input_file(input_path):
@@ -271,528 +327,683 @@ def read_input_file(input_path):
     Read the Q-Chem input file.
 
     Args:
-        input_path (Path): Path to the input file.
+        input_path (str): Path to the input file.
 
     Returns:
-        list: Lines of the input file.
+        str: The text of the input file.
 
     Raises:
-        SystemExit: If the input file does not exist.
+        SubmissionError: If the input file does not exist.
     """
-    if not input_path.is_file():
-        print(
-            f"Error: Input file '{input_path}' does not exist. "
-            "Please check the file path and try again.",
-            file=sys.stderr
-        )
-        sys.exit(1)
-    lines = input_path.read_text().splitlines(keepends=True)
-    return lines
+    if not os.path.isfile(input_path):
+        raise SubmissionError(f"Input file '{input_path}' does not exist. Please check the file path and try again.")
+    with open(input_path) as handle:
+        return handle.read()
 
 
-def parse_mem_total_from_input(lines):
-    """
-    Parse all mem_total values from Q-Chem input file lines.
-
-    Args:
-        lines (list): Lines from the Q-Chem input file.
-
-    Returns:
-        list: List of mem_total values found, empty list if none found.
-    """
-    input_text = ''.join(lines)
-    mem_total_values = []
-    matches = re.findall(r'\$rem(.*?)\$end', input_text, re.DOTALL | re.IGNORECASE)
-    for block in matches:
-        matches_mem_total = re.findall(
-            r'\bmem_total\s*=?\s*(\d+)', block, re.IGNORECASE)
-        mem_total_values.extend(int(value) for value in matches_mem_total)
-    return mem_total_values
+# A $rem block of the Q-Chem input; and what stands before a mem_total value in it, and the value in MB
+REM_BLOCK = re.compile(r"\$rem\b.*?\$end", re.IGNORECASE | re.DOTALL)
+MEM_TOTAL = re.compile(r"(\bmem_total\s*=?\s*)(\d+)", re.IGNORECASE)
 
 
-def adjust_mem_total_in_input(lines, mem_total_value):
+def adjust_mem_total_in_input(input_text, mem_total_value):
     """
     Adjust the mem_total value in all $rem blocks in the Q-Chem input file.
 
     If mem_total is not found in a $rem block, it is added.
 
     Args:
-        lines (list): Lines from the Q-Chem input file.
-        mem_total_value (int): The mem_total value to set.
+        input_text (str): The text of the input file.
+        mem_total_value (int): The mem_total value to set (in MB).
 
     Returns:
-        tuple: (list of lines, bool indicating whether changes were made)
+        str: The text of the input file with it.
     """
-    input_text = ''.join(lines)
-    original_input_text = input_text  # Save original input
+    def set_mem_total(rem_block):
+        block = rem_block.group(0)
+        if MEM_TOTAL.search(block):
+            return MEM_TOTAL.sub(rf"\g<1>{mem_total_value}", block)
+        return f"{block[:4]}\n   mem_total {mem_total_value}{block[4:]}"  # after '$rem'
 
-    # Function to adjust mem_total in a single $rem block
-    def adjust_rem_block(match):
-        rem_block = match.group(0)
-        # Check if mem_total is present
-        if re.search(r'\bmem_total\s*=?\s*\d+', rem_block, re.IGNORECASE):
-            # Replace the existing mem_total value
-            rem_block = re.sub(
-                r'(\bmem_total\s*=?\s*)(\d+)',
-                r'\g<1>{}'.format(mem_total_value),
-                rem_block,
-                flags=re.IGNORECASE
-            )
-        else:
-            # Add mem_total to the $rem block
-            rem_block = rem_block.replace(
-                '$rem',
-                f'$rem\n   mem_total {mem_total_value}',
-                1
-            )
-        return rem_block
-
-    # Adjust all $rem blocks
-    adjusted_input_text = re.sub(
-        r'\$rem(.*?)\$end',
-        adjust_rem_block,
-        input_text,
-        flags=re.DOTALL | re.IGNORECASE
-    )
-
-    changes_made = adjusted_input_text != original_input_text
-    new_lines = adjusted_input_text.splitlines(keepends=True)
-
-    return new_lines, changes_made
+    return REM_BLOCK.sub(set_mem_total, input_text)
 
 
-def process_parallel_settings(args):
+def process_memory_settings(args, input_text):
     """
-    Determine cpus and qchem_processors based on parallel type and arguments.
+    Handle memory settings in the input file.
+
+    -m sets mem_total in every $rem block of the input, in MB unless it names a unit. Without -m the input's own
+    values count.
 
     Args:
-        args: Command-line arguments.
+        args (argparse.Namespace): Parsed command-line arguments.
+        input_text (str): The text of the input file.
+
+    Returns:
+        tuple: (list of mem_total values in MB, text of the input file with them)
+    """
+    if args.memory is not None:
+        input_text = adjust_mem_total_in_input(input_text, int(to_mb(args.memory)))
+    mem_total_values = [int(match.group(2)) for rem_block in REM_BLOCK.findall(input_text)
+                        for match in MEM_TOTAL.finditer(rem_block)]
+    if args.memory is not None and not mem_total_values:
+        print("Warning: No $rem blocks found in the input to set mem_total.", file=sys.stderr)
+    return mem_total_values, input_text
+
+
+def process_parallel_settings(args, settings):
+    """
+    Determine cpus and qchem_processors based on the parallel type and arguments.
+
+    Q-Chem runs MPI processes (qchem -mpi -np) when -p is above 1, else one process on its OpenMP threads
+    (qchem -nt). -P names the kind of parallel run and must agree with -p.
+
+    Args:
+        args (argparse.Namespace): Parsed command-line arguments.
+        settings (dict): The settings in force; 'parallel' is -p and 'cpus' is -c.
 
     Returns:
         tuple: cpus (int), qchem_processors (int)
+
+    Raises:
+        SubmissionError: If -P and -p contradict each other.
     """
-    if args.parallel_type == 'openmpi':
-        if args.parallel is not None:
-            qchem_processors = args.parallel
-        else:
-            print("Error: The '--parallel' (-p) option must be specified when using '--parallel-type openmpi'.",
-                  file=sys.stderr)
-            sys.exit(1)
-        cpus = args.cpus if args.cpus is not None else 1
-    elif args.parallel_type == 'openmp':
-        cpus = args.cpus if args.cpus is not None else 1
-        qchem_processors = 1
-    else:
-        print("Error: Unknown parallel type specified.", file=sys.stderr)
-        sys.exit(1)
+    cpus = positive_integer(settings["cpus"], "--cpus")
+    qchem_processors = positive_integer(settings["parallel"], "--parallel")
+    if args.parallel_type == "openmpi" and qchem_processors == 1:
+        raise SubmissionError("The '--parallel' (-p) option must be specified, above 1, when using "
+                              "'--parallel-type openmpi'.")
+    if args.parallel_type == "openmp" and qchem_processors > 1:
+        raise SubmissionError(f"'--parallel-type openmp' runs one process on its threads, but -p {qchem_processors} "
+                              f"asks for MPI processes: use -c for threads, or leave out -P.")
     return cpus, qchem_processors
 
 
-def check_memory_requirements(args, mem_total_values, cpus, qchem_processors, mem_per_cpu):
+def to_mb(text, unit="M"):
+    """Read a memory size as Slurm writes it, '4000', '500M', '64G' or '2T', in MB; a plain number has the unit."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)B?\s*", str(text), re.IGNORECASE)
+    if not match:
+        raise SubmissionError(f"cannot read memory {text!r}: use e.g. 4000, 500M or 64G")
+    megabytes = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 ** 2}
+    return float(match.group(1)) * megabytes[(match.group(2) or unit).upper()]
+
+
+def positive_integer(text, what):
+    """Read the count of a flag or setting: a whole number of at least 1."""
+    if not str(text).strip().isdigit() or int(text) < 1:
+        raise SubmissionError(f"{what} takes a whole number of at least 1, not {text!r}")
+    return int(text)
+
+
+def check_node_limits(settings, resources):
     """
-    Check if any mem_total value exceeds total SLURM memory.
+    Check the resources against a node of each requested partition that the 'partitions' setting describes, as
+    NAME:CORES or NAME:CORES:MEMORY, e.g. 'batch:64:256G, long:48'.
 
     Args:
-        mem_total_values (list of int): mem_total values in MB.
-        cpus (int): Number of CPUs per task.
-        qchem_processors (int): Number of MPI processes for Q-Chem.
-        args: Command-line arguments.
-        mem_per_cpu (int): Memory per CPU in MB.
+        settings (dict): The settings in force.
+        resources (Resources): What the job asks for.
+
+    Returns:
+        list: One sentence per mismatch.
 
     Raises:
-        SystemExit: If any mem_total value exceeds total SLURM memory.
+        SubmissionError: If an entry of 'partitions' is in neither form.
     """
-    if args.parallel_type == 'openmpi':
-        total_slurm_memory = qchem_processors * cpus * mem_per_cpu  # MB
-    elif args.parallel_type == 'openmp':
-        total_slurm_memory = cpus * mem_per_cpu  # MB
+    nodes = {}
+    for entry in filter(None, (part.strip() for part in settings["partitions"].split(","))):
+        fields = [field.strip() for field in entry.split(":")]
+        if len(fields) not in (2, 3) or not fields[1].isdigit():
+            raise SubmissionError(f"partitions entry {entry!r} is not NAME:CORES or NAME:CORES:MEMORY")
+        nodes[fields[0]] = (int(fields[1]), to_mb(fields[2]) if len(fields) == 3 else None)
 
-    for idx, mem_total_value in enumerate(mem_total_values, start=1):
-        if mem_total_value > total_slurm_memory:
-            print(
-                f"Error: mem_total value ({mem_total_value} MB) in $rem block {idx} exceeds "
-                f"total SLURM memory ({total_slurm_memory} MB).",
-                file=sys.stderr
-            )
-            print(
-                "Adjust '--memory', '--cpus', '--parallel', or mem_total in input file to ensure total "
-                "Q-Chem memory does not exceed total SLURM memory.",
-                file=sys.stderr
-            )
-            sys.exit(1)
+    errors = []
+    cores = resources.processes * resources.threads
+    for partition in filter(None, settings["partition"].split(",")):
+        node_cores, node_memory = nodes.get(partition, (cores, None))
+        if cores > node_cores:
+            errors.append(f"Partition {partition} has {node_cores} cores per node, {cores} asked.")
+        if resources.mem_per_cpu and node_memory and cores * resources.mem_per_cpu > node_memory:
+            errors.append(f"Partition {partition} has {node_memory:.0f} MB per node, "
+                          f"{cores} CPUs x {resources.mem_per_cpu:.0f} MB asked.")
+    return errors
 
 
-def process_memory_settings(args, lines, cpus, qchem_processors, input_path, mem_per_cpu):
+def validate_resources(args, settings, cpus, qchem_processors):
     """
-    Handle memory settings, adjust input file if needed.
+    Validate resource allocation: the job against a node of its partition.
 
     Args:
-        args: Command-line arguments.
-        lines (list): Lines from the input file.
+        args (argparse.Namespace): Parsed command-line arguments.
+        settings (dict): The settings in force.
         cpus (int): Number of CPUs per task.
         qchem_processors (int): Number of MPI processes for Q-Chem.
-        input_path (Path): Path to the input file.
-        mem_per_cpu (int): Memory per CPU in MB.
 
     Returns:
-        tuple: (list of mem_total values, list of lines)
-    """
-    # Parse mem_total values from input file
-    input_file_mem_total_values = parse_mem_total_from_input(lines)
-
-    if args.memory is not None:
-        mem_total_value = args.memory  # In MB
-        
-        # Adjust mem_total in input file
-        new_lines, changes_made = adjust_mem_total_in_input(lines, mem_total_value)
-        if changes_made:
-            # Overwrite the input file
-            with input_path.open('w') as f:
-                f.writelines(new_lines)
-            print(
-                f"Input file '{input_path}' updated with mem_total value ({mem_total_value} MB) in all $rem blocks.",
-                file=sys.stderr
-            )
-            lines = new_lines
-        else:
-            print(
-                f"mem_total values in '{input_path}' are already set to {mem_total_value} MB.",
-                file=sys.stderr
-            )
-
-        # Re-parse mem_total_values in case new ones were added
-        mem_total_values = parse_mem_total_from_input(lines)
-        if not mem_total_values:
-            print(
-                f"No $rem blocks found in '{input_path}' to set mem_total.",
-                file=sys.stderr
-            )
-        # Check memory requirements
-        check_memory_requirements(args, mem_total_values, cpus, qchem_processors, mem_per_cpu)
-    else:
-        if input_file_mem_total_values:
-            mem_total_values = input_file_mem_total_values
-            # Check if any mem_total value exceeds total SLURM memory
-            check_memory_requirements(args, mem_total_values, cpus, qchem_processors, mem_per_cpu)
-        else:
-            mem_total_values = []
-            # No mem_total set and no --memory provided; no action needed
-
-    return mem_total_values, lines
-
-
-def handle_version_settings(args, cluster_name):
-    """
-    Retrieve Q-Chem version settings and return module load commands, qcsetup path, and environment variables.
-
-    Args:
-        args (argparse.Namespace): Parsed command-line arguments.
-        cluster_name (str): Name of the cluster.
-
-    Returns:
-        tuple: (list of module load commands, str of Q-Chem qcsetup path, list of environment variables, 
-                bool indicating MPI support, list of MPI modules)
-    """
-    cluster_config = CLUSTER_CONFIGS.get(cluster_name, CLUSTER_CONFIGS["g2"])
-    qchem_versions = cluster_config["qchem_versions"]
-    
-    if args.version == 'modqchem':
-        if not args.qcsetup:
-            print("Error: The '--qcsetup' option must be specified when using version 'modqchem'.", file=sys.stderr)
-            sys.exit(1)
-        module_load_commands = []
-        qcsetup_file = args.qcsetup
-        environment_vars = []
-        mpi_support = False
-        mpi_modules = []
-    elif args.version in qchem_versions:
-        version_info = qchem_versions[args.version]
-        module_load_commands = version_info.get('module_loads', [])
-        qcsetup_file = version_info.get('qcsetup_file', '')
-        environment_vars = version_info.get('environment', [])
-        mpi_support = version_info.get('mpi_support', False)
-        mpi_modules = version_info.get('mpi_modules', [])
-    else:
-        print(f"Error: Q-Chem version '{args.version}' is not recognized for cluster '{cluster_name}'.", file=sys.stderr)
-        available_versions = list(qchem_versions.keys()) + ['modqchem']
-        print(f"Available versions for {cluster_name}: {', '.join(available_versions)}.", file=sys.stderr)
-        sys.exit(1)
-
-    # Override qcsetup file and clear environment vars if qcsetup is provided via command line
-    if args.qcsetup and args.version != 'modqchem':
-        print(f"Using custom qcsetup file: {args.qcsetup} for version {args.version}", file=sys.stderr)
-        qcsetup_file = args.qcsetup
-        # Clear environment_vars since we'll use the qcsetup file instead
-        environment_vars = []
-    
-    return module_load_commands, qcsetup_file, environment_vars, mpi_support, mpi_modules
-
-
-def generate_slurm_script(
-        args, input_path, module_load_commands, qcsetup_file, environment_vars, 
-        cpus, qchem_processors, mem_per_cpu, mpi_support, mpi_modules, cluster_name
-        ):
-    """
-    Generate the SLURM script based on provided parameters.
-
-    Args:
-        args (argparse.Namespace): Parsed command-line arguments.
-        input_path (Path): Path to the input file.
-        module_load_commands (list): List of module load commands.
-        qcsetup_file (str): Path to qcsetup file.
-        environment_vars (list): List of environment variables to set.
-        cpus (int): Number of CPUs per task.
-        qchem_processors (int): Number of MPI processes for Q-Chem.
-        mem_per_cpu (int): Memory per CPU in MB.
-        mpi_support (bool): Whether the Q-Chem version supports MPI.
-        mpi_modules (list): List of MPI modules to load if needed.
-        cluster_name (str): Name of the cluster.
-
-    Returns:
-        str: Name of the generated SLURM script file.
-    """
-    job_name = args.job_name or input_path.stem
-    output_file = args.output or f"{input_path.stem}.out"
-    error_file = args.error or f"{input_path.stem}.err"
-
-    slurm_script = f'{job_name}.slurm'
-    slurm_script_path = Path(slurm_script)
-
-    # Get configuration from cluster config
-    cluster_config = CLUSTER_CONFIGS.get(cluster_name, CLUSTER_CONFIGS["g2"])
-    exclude_config = cluster_config.get("exclude_nodes", {})
-    partition_excludes = exclude_config.get(args.partition, [])
-    scratch_base_dir = cluster_config.get("scratch_base_dir")
-
-    with slurm_script_path.open('w') as f:
-        # SLURM directives
-        f.write('#!/bin/bash\n')
-        f.write(f'#SBATCH --export=ALL\n')
-        f.write(f'#SBATCH --job-name={job_name}\n')
-        f.write(f'#SBATCH --output={error_file}\n')
-        f.write(f'#SBATCH --error={error_file}\n')
-
-        # Partition setting
-        f.write(f'#SBATCH --partition={args.partition}\n')
-
-        # Resource allocation
-        f.write(f'#SBATCH --nodes=1\n')
-        f.write(f'#SBATCH --ntasks={qchem_processors}\n')
-        f.write(f'#SBATCH --cpus-per-task={cpus}\n')
-
-        # Memory per CPU - use cluster-specific value
-        f.write(f'#SBATCH --mem-per-cpu={mem_per_cpu}\n')
-
-        # Walltime
-        f.write(f'#SBATCH --time={args.walltime}\n')
-
-        # Node and exclude settings
-        if args.nodename:
-            f.write(f'#SBATCH --nodelist={args.nodename}\n')
-
-        # Handle node exclusions - combine user-specified excludes with config excludes
-        exclude_nodes = args.exclude
-        if partition_excludes:
-            config_excludes = ",".join(partition_excludes)
-            if exclude_nodes:
-                exclude_nodes = f"{exclude_nodes},{config_excludes}"
-            else:
-                exclude_nodes = config_excludes
-                
-        if exclude_nodes:
-            f.write(f'#SBATCH --exclude={exclude_nodes}\n')
-        
-        f.write('\n# Load modules\n')
-        f.write('module purge\n')
-        for cmd in module_load_commands:
-            f.write(f'{cmd}\n')
-
-        # Set cluster-specific environment variables
-        if environment_vars:
-            f.write('\n# Set cluster-specific environment variables\n')
-            for env_var in environment_vars:
-                f.write(f'{env_var}\n')
-
-        # Load OpenMPI module if using OpenMPI and this version supports it
-        if args.parallel_type == 'openmpi':
-            if not mpi_support:
-                print(f"Warning: Q-Chem version {args.version} may not support MPI on {cluster_name}.", file=sys.stderr)
-                if not args.force:
-                    print("Use --force to proceed anyway.", file=sys.stderr)
-                    sys.exit(1)
-            if mpi_modules:
-                f.write('\n# Load MPI modules\n')
-                for module in mpi_modules:
-                    f.write(f'module load {module}\n')
-
-        # Source qcsetup file
-        if qcsetup_file:
-            f.write(f'\n# Source qcsetup file\n')
-            f.write(f'source {qcsetup_file}\n')
-
-        # Set scratch directory
-        f.write('export ORIG=$PWD\n')
-        f.write('random_str=$(tr -dc a-z0-9 </dev/urandom | head -c 3)\n')
-        if args.scratch:
-            f.write(f'export QCSCRATCH={args.scratch}\n')
-        else:
-            f.write(f'export QCSCRATCH={scratch_base_dir}\n')
-            f.write('export scrname=q${SLURM_JOB_ID}${random_str}\n')
-
-        f.write('\n# Start Q-Chem job\n')
-        f.write('echo "Starting Q-Chem job with SLURM job ID: $SLURM_JOB_ID"\n')
-        f.write('echo "Running on host $(hostname)"\n')
-        f.write('echo "Time is $(date)"\n')
-        f.write('echo "Directory is $ORIG"\n')
-        f.write('echo "SCRATCH_DIR is set to $QCSCRATCH/$scrname"\n')
-        f.write('echo "Cluster: $CLUSTER_NAME"\n')
-        f.write('\n# Record start time\n')
-        f.write('start_time=$(date +%s)\n')
-
-        f.write('\n# Run Q-Chem job\n')
-
-        # Build Q-Chem command
-        qchem_cmd = 'qchem '
-
-        # Add save options
-        if args.save_all:
-            qchem_cmd += '-save '
-
-        # Add MPI options
-        if args.parallel_type == 'openmpi':
-            if cpus > 1:
-                f.write(f'export OMP_NUM_THREADS={cpus}\n')
-                qchem_cmd += f'-mpi -np {qchem_processors} -nt {cpus} '
-            else:
-                qchem_cmd += f'-mpi -np {qchem_processors} '
-        elif args.parallel_type == 'openmp':
-            if cpus > 1:
-                f.write(f'export OMP_NUM_THREADS={cpus}\n')
-                qchem_cmd += f'-nt {cpus} '
-            else:
-                pass  # Single-threaded, no need to set -nt
-
-        # Add input and output files
-        qchem_cmd += f'{input_path} {output_file} '
-
-        if not args.scratch:
-            qchem_cmd += '$scrname'
-
-        f.write(f'echo $PWD\n')
-        f.write('\n')
-        # Run Q-Chem command
-        f.write(f'{qchem_cmd} || {{ echo "Warning: Q-Chem execution might have failed."; }}\n')
-
-        f.write('\n# Record end time\n')
-        f.write('end_time=$(date +%s)\n')
-        f.write('elapsed=$((end_time - start_time))\n')
-        f.write('echo "Q-Chem job finished at $(date)"\n')
-        f.write('echo "Elapsed time: $elapsed seconds"\n')
-
-        f.write('\n')
-        if args.save or args.save_all:
-            f.write('# Copy saved files back to original directory\n')
-            f.write('if [ -d "$QCSCRATCH/$scrname" ]; then\n')
-            f.write(f'  cp -r "$QCSCRATCH/$scrname" "$ORIG/{job_name}_scratch" || '
-                    '{ echo "Error: Failed to copy saved files"; exit 1; }\n')
-            f.write(f'  echo "Copied $QCSCRATCH/$scrname to $ORIG/{job_name}_scratch"\n')
-            f.write('fi\n')
-
-        # Clean up scratch directory
-        if not args.save_scratch:
-            f.write('\n# Clean up scratch directory\n')
-            f.write('rm -rf "$QCSCRATCH/$scrname" || '
-                    '{ echo "Warning: Failed to remove scratch directory"; }\n')
-        else:
-            f.write('echo "Not deleting scratch directory due to --save-scratch option"\n')
-
-    return slurm_script
-
-
-def submit_job(slurm_script, args):
-    """
-    Submit the job using sbatch and handle the output.
-
-    Args:
-        slurm_script (str): Name of the SLURM script file.
-        args (argparse.Namespace): Parsed command-line arguments.
+        Resources: Tasks, CPUs per task and memory per CPU in MB (or None).
 
     Raises:
-        SystemExit: If job submission fails.
+        SubmissionError: If mismatches are found and not forced.
     """
-    if args.dryrun:
-        print(f"Dry run: SLURM script written to {slurm_script}")
-    else:
-        # Submit the job
-        cmd = ['sbatch', str(slurm_script)]
-        try:
-            result = subprocess.run(
-                cmd, 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE,
-                universal_newlines=True, 
-                check=True
-            )
-            # Parse job ID from output
-            job_id = None
-            for line in result.stdout.strip().split('\n'):
-                if 'Submitted batch job' in line:
-                    job_id = line.strip().split()[-1]
-                    break
-            if job_id:
-                print(f'Submitted job {job_id}')
-            else:
-                print(
-                    'Error: Failed to parse job ID from sbatch output.', 
-                    file=sys.stderr
-                )
-                sys.exit(1)
-        except subprocess.CalledProcessError as e:
-            print(
-                f"Error: Failed to submit job. sbatch returned an error:\n"
-                f"{e.stderr}", 
-                file=sys.stderr
-            )
-            sys.exit(1)
-
-        if not args.save_slurm:
-            # Clean up the SLURM script
-            slurm_script_path = Path(slurm_script)
-            if slurm_script_path.exists():
-                slurm_script_path.unlink()
+    resources = Resources(
+        processes=qchem_processors,
+        threads=cpus,
+        mem_per_cpu=to_mb(settings["mem_per_cpu"]) if settings["mem_per_cpu"] else None,
+    )
+    errors = check_node_limits(settings, resources)
+    if errors and not args.force:
+        raise SubmissionError("Mismatch detected: " + " ".join(errors) + " Use '--force' to proceed anyway, or "
+                              "adjust your command-line arguments.")
+    for error in errors:
+        print(f"Warning: Proceeding despite mismatch: {error}", file=sys.stderr)
+    return resources
 
 
-def main():
-    """Main function to parse arguments and run the Q-Chem job submission."""
-    args, cluster_name = parse_arguments()
-    
-    # Get cluster config
-    _, cluster_config = detect_cluster()
-    # Use user-provided mem-per-cpu if specified, otherwise use cluster default
-    mem_per_cpu = getattr(args, 'mem_per_cpu', None) or cluster_config["mem_per_cpu"]
-    
-    input_path = Path(args.input_file)
-    lines = read_input_file(input_path)
+def check_memory_requirements(mem_total_values, resources):
+    """
+    Check if any mem_total value exceeds the memory the job holds.
+
+    Args:
+        mem_total_values (list of int): mem_total values in MB, one per $rem block that sets it.
+        resources (Resources): What the job asks for.
+
+    Raises:
+        SubmissionError: If any mem_total value exceeds the job's memory.
+    """
+    if resources.mem_per_cpu is None:
+        return
+    total_job_memory = resources.processes * resources.threads * resources.mem_per_cpu
+    for index, mem_total_value in enumerate(mem_total_values, start=1):
+        if mem_total_value > total_job_memory:
+            raise SubmissionError(f"mem_total value ({mem_total_value} MB) in $rem block {index} exceeds the job's "
+                                  f"memory ({total_job_memory:.0f} MB). Adjust '--memory', '--mem-per-cpu', "
+                                  f"'--cpus' or '--parallel', or mem_total in the input file.")
+
+
+def prepare_input(input_path, args, settings):
+    """
+    Prepare one Q-Chem input for submission: mem_total set as the flags ask, the resources validated.
+
+    Args:
+        input_path (str): Path to the input file.
+        args (argparse.Namespace): Parsed command-line arguments.
+        settings (dict): The settings in force.
+
+    Returns:
+        Resources: What the job of this input asks for.
+
+    Raises:
+        SubmissionError: If the input is missing or a check fails; the input file is then left as it was.
+    """
+    original_text = read_input_file(input_path)
 
     # Process parallel settings
-    cpus, qchem_processors = process_parallel_settings(args)
+    cpus, qchem_processors = process_parallel_settings(args, settings)
+    resources = validate_resources(args, settings, cpus, qchem_processors)
 
     # Process memory settings
-    mem_total_values, lines = process_memory_settings(args, lines, cpus, qchem_processors, input_path, mem_per_cpu)
-    
-    # Retrieve Q-Chem version settings for the current cluster
-    module_load_commands, qcsetup_file, environment_vars, mpi_support, mpi_modules = handle_version_settings(args, cluster_name)
+    mem_total_values, input_text = process_memory_settings(args, original_text)
+    check_memory_requirements(mem_total_values, resources)
 
-    # Generate SLURM script
-    slurm_script = generate_slurm_script(
-        args, input_path, module_load_commands, qcsetup_file, 
-        environment_vars, cpus, qchem_processors, mem_per_cpu, 
-        mpi_support, mpi_modules, cluster_name
+    # Everything is checked: overwrite the input file if a flag changed it
+    if input_text != original_text:
+        with open(input_path, "w") as handle:
+            handle.write(input_text)
+        print(f"Input file '{input_path}' overwritten: mem_total {mem_total_values[0]} MB in every $rem block.",
+              file=sys.stderr)
+    return resources
+
+
+def prepare_jobs(inputs, args, settings, scheduler):
+    """
+    Prepare the jobs of a submission: one job per input, or with --list the job arrays over the inputs.
+
+    A job array runs 'batch' inputs per task, one after another. Its inputs stand in a tasks file and its tasks log
+    to a log folder, both beside the list; a list with more tasks than array_max becomes several arrays.
+
+    Args:
+        inputs (list): Paths of the input files.
+        args (argparse.Namespace): Parsed command-line arguments.
+        settings (dict): The settings in force.
+        scheduler (Slurm or Pbs): The scheduler.
+
+    Returns:
+        list: The jobs.
+
+    Raises:
+        SubmissionError: If an input fails its checks.
+    """
+    inputs = [os.path.abspath(input_path) for input_path in inputs]
+    resources = [prepare_input(input_path, args, settings) for input_path in inputs]
+
+    # One job per input: script and record beside the input. With --keep-attempts the scheduler begins the record
+    # as <record>.new, and the job gives it its name once the earlier run is moved away.
+    if not args.list:
+        jobs = []
+        for input_path, input_resources in zip(inputs, resources):
+            origin, name = os.path.split(os.path.splitext(input_path)[0])
+            job_name = args.job_name or name
+            record = os.path.join(origin, args.error or name + ".err")
+            jobs.append(Job(script=os.path.join(origin, job_name + scheduler.suffix), name=job_name, record=record,
+                            log=record + ".new" if args.keep_attempts else record, resources=input_resources,
+                            input=input_path, array=None))
+        return jobs
+
+    # Job arrays: every task asks for the same resources, as the flags and settings give them
+    batch = positive_integer(settings["batch"], "--batch")
+    array_max = positive_integer(settings["array_max"], "array_max")
+    throttle = f"%{settings['throttle']}" if settings["throttle"] else ""
+
+    # The tasks file holds the inputs, one per line; an array task logs to the log folder
+    base = os.path.splitext(os.path.abspath(args.list))[0]
+    tasks_file, log_dir = base + ".tasks", base + "-logs"
+    with open(tasks_file, "w") as handle:
+        handle.writelines(input_path + "\n" for input_path in inputs)
+    os.makedirs(log_dir, exist_ok=True)
+
+    tasks = math.ceil(len(inputs) / batch)
+    jobs = []
+    for number, offset in enumerate(range(0, tasks, array_max), start=1):
+        part = f"-p{number}" if tasks > array_max else ""
+        array = Array(tasks_file=tasks_file, offset=offset, batch=batch,
+                      range=f"0-{min(array_max, tasks - offset) - 1}{throttle}")
+        jobs.append(Job(script=base + part + scheduler.suffix, name=(args.job_name or os.path.basename(base)) + part,
+                        record=None, log=log_dir, resources=resources[0], input=None, array=array))
+    return jobs
+
+
+class Slurm:
+    """What a job script and its submission need written Slurm's way."""
+
+    name = "Slurm"
+    suffix = ".slurm"                                          # of the job script
+    submit_setting = "sbatch"                                  # the setting that holds the submit command
+    submitted = re.compile(r"Submitted batch job (\d+)")       # what the submit command prints: the job ID
+    job_id = "$SLURM_JOB_ID"                                   # the job's id and its array task, inside the job
+    task_id = "$SLURM_ARRAY_TASK_ID"
+    can_exclude = True                                         # nodes can be excluded
+
+    def directives(self, job, settings):
+        """
+        The #SBATCH lines of a job script. Slurm writes the job's lines, and its own messages, to the job's log:
+        the record file of a single job, a file per task in the log folder of an array.
+
+        Args:
+            job (Job): The job.
+            settings (dict): The settings in force.
+
+        Returns:
+            list: The lines.
+        """
+        log_file = os.path.join(job.log, "%x_%A_%a.log") if job.array else job.log
+        lines = [
+            "#SBATCH --export=ALL",
+            f"#SBATCH --job-name={job.name}",
+            f"#SBATCH --output={log_file}",
+            f"#SBATCH --error={log_file}",
+        ]
+        if settings["partition"]:
+            lines.append(f"#SBATCH --partition={settings['partition']}")
+        lines += [
+            "#SBATCH --nodes=1",
+            f"#SBATCH --ntasks={job.resources.processes}",
+            f"#SBATCH --cpus-per-task={job.resources.threads}",
+        ]
+        if job.resources.mem_per_cpu:
+            lines.append(f"#SBATCH --mem-per-cpu={math.ceil(job.resources.mem_per_cpu)}")
+        if settings["walltime"]:
+            lines.append(f"#SBATCH --time={settings['walltime'].strip()}")
+        if job.array:
+            lines.append(f"#SBATCH --array={job.array.range}")
+        if settings["nodename"]:
+            lines.append(f"#SBATCH --nodelist={settings['nodename']}")
+        if settings["exclude"]:
+            lines.append(f"#SBATCH --exclude={settings['exclude']}")
+        return lines
+
+
+class Pbs:
+    """What a job script and its submission need written the way of PBS (Torque)."""
+
+    name = "PBS"
+    suffix = ".pbs"                                            # of the job script
+    submit_setting = "qsub"                                    # the setting that holds the submit command
+    submitted = re.compile(r"^(\d+(?:\[\])?(?:\.\S+)?)\s*$", re.MULTILINE)  # what it prints: the job ID
+    job_id = "$PBS_JOBID"                                      # the job's id and its array task, inside the job
+    task_id = "$PBS_ARRAYID"
+    can_exclude = False                                        # PBS has no option to exclude nodes
+
+    def directives(self, job, settings):
+        """
+        The #PBS lines of a job script, and the line that writes the job's lines to its log, as PBS copies them
+        only at the job's end. The arguments are those of Slurm.directives.
+        """
+        cores = job.resources.processes * job.resources.threads
+        lines = [
+            f"#PBS -N {job.name[:15]}",
+            "#PBS -j oe",
+            "#PBS -o /dev/null",
+            "#PBS -r n",
+        ]
+        if settings["partition"]:
+            lines.append(f"#PBS -q {settings['partition']}")
+        lines.append(f"#PBS -l nodes={settings['nodename'] or '1'}:ppn={cores}")
+        if job.resources.mem_per_cpu:
+            lines.append(f"#PBS -l pmem={math.ceil(job.resources.mem_per_cpu * job.resources.threads)}mb")
+        if settings["walltime"]:
+            lines.append(f"#PBS -l walltime={self.walltime(settings['walltime'])}")
+        log_file = shlex.quote(job.log)
+        if job.array:
+            lines.append(f"#PBS -t {job.array.range}")
+            log_file += '/"' + job.name[:15] + '_${PBS_JOBID%%\\[*}_$PBS_ARRAYID.log"'
+        lines.append(f"exec > {log_file} 2>&1")
+        return lines
+
+    @staticmethod
+    def walltime(text):
+        """
+        A wall time in Slurm's formats, read as Slurm reads them (MM, MM:SS, HH:MM:SS, D-HH, D-HH:MM, D-HH:MM:SS),
+        in the HH:MM:SS that PBS takes.
+        """
+        match = re.fullmatch(r"(?:(\d+)-)?(\d+)(?::(\d+))?(?::(\d+))?", text.strip())
+        if not match:
+            raise SubmissionError(f"cannot read wall time {text!r}: use Slurm's format, e.g. 30 (minutes), "
+                                  f"12:00:00, 2-00:00:00")
+        days, first, second, third = (int(number or 0) for number in match.groups())
+        if match.group(1):                        # D-HH[:MM[:SS]]
+            minutes = (days * 24 + first) * 60 + second
+            seconds = third
+        elif match.group(4):                      # HH:MM:SS
+            minutes, seconds = first * 60 + second, third
+        else:                                     # MM[:SS]
+            minutes, seconds = first, second
+        return f"{minutes // 60}:{minutes % 60:02d}:{seconds:02d}"
+
+
+SCHEDULERS = {"slurm": Slurm, "pbs": Pbs}
+
+
+def select_scheduler(settings):
+    """
+    Select the scheduler that the 'scheduler' setting names.
+
+    Args:
+        settings (dict): The settings in force.
+
+    Returns:
+        Slurm or Pbs: The scheduler.
+
+    Raises:
+        SubmissionError: If the setting names no scheduler qqchem knows, or asks for what the scheduler cannot do.
+    """
+    if settings["scheduler"] not in SCHEDULERS:
+        raise SubmissionError(f"scheduler is slurm or pbs, not {settings['scheduler']!r}")
+    scheduler = SCHEDULERS[settings["scheduler"]]()
+    if settings["exclude"] and not scheduler.can_exclude:
+        raise SubmissionError(f"{scheduler.name} has no option to exclude nodes: leave out --exclude")
+    return scheduler
+
+
+def generate_job_script(job, args, settings, build, scheduler):
+    """
+    Generate the job script based on provided parameters: its lines, written here from the first to the last.
+
+    Q-Chem keeps its own scratch: it runs from the input's folder, writes its output file itself and puts its
+    temporary files into QCSCRATCH. Without a save name it deletes them at its end; with one (--save) it keeps there
+    the few files a later job can read, and with -save (-f) all of them.
+
+    Args:
+        job (Job): The job: one input, or a job array over the inputs of a list.
+        args (argparse.Namespace): Parsed command-line arguments.
+        settings (dict): The settings in force.
+        build (Build): The Q-Chem build.
+        scheduler (Slurm or Pbs): The scheduler.
+    """
+    resources = job.resources
+    qchem = shlex.quote(build.qchem)
+    scratch = settings["scratch"].replace('"', "")
+    time_command = shlex.quote(settings["time_command"])
+    memory = f"{resources.mem_per_cpu:.0f} MB" if resources.mem_per_cpu else "default"
+    record_resources = (f"Resources: partition {settings['partition'] or 'default'}, "
+                        f"processes {resources.processes}, CPUs per process {resources.threads}, "
+                        f"memory per CPU {memory}, wall time {settings['walltime'] or 'default'}")
+    record_build = "Build:     " + (build.name if build.label == build.name else f"{build.name} ({build.label})")
+
+    # Q-Chem's arguments: the kind of parallel run (-mpi -np for processes, -nt for threads), the input and the
+    # output, and with --save the name under which it keeps scratch files
+    arguments = ["-save"] if args.save_all else []
+    if resources.processes > 1:
+        arguments += ["-mpi", "-np", str(resources.processes)]
+    if resources.threads > 1:
+        arguments += ["-nt", str(resources.threads)]
+    arguments += ['"$INPUT"', '"$OUTPUT"']
+    if args.save or args.save_all:
+        arguments.append('"${NAME}_scratch"')
+
+    # Scheduler directives
+    lines = ["#!/bin/bash"]
+    lines += scheduler.directives(job, settings)
+
+    # Modules and environment variables of the build, the modules of a run with MPI processes, the setup file
+    lines += ["", "# Load modules"]
+    if build.modules or build.qcsetup:
+        lines.append("module purge")
+    for module in build.modules:
+        lines.append(f"module load {shlex.quote(module)}")
+    for variable, value in build.exports:
+        value = value.replace('"', '\\"')
+        lines.append(f'export {variable}="{value}"')
+    if resources.processes > 1:
+        for module in build.mpi_modules:
+            lines.append(f"module load {shlex.quote(module)}")
+    if build.qcsetup:
+        lines.append(f"source {shlex.quote(build.qcsetup)}")
+    lines.append(f"export OMP_NUM_THREADS={resources.threads}")
+
+    # The input: named here for a single job; a task of a job array reads its inputs from the tasks file
+    if job.array:
+        tasks_file = shlex.quote(job.array.tasks_file)
+        lines += [
+            "",
+            "# Inputs of this array task: lines of the tasks file, run one after another",
+            f"first=$((({scheduler.task_id} + {job.array.offset}) * {job.array.batch} + 1))",
+            f'mapfile -t inputs < <(sed -n "$first,$((first + {job.array.batch - 1}))p" {tasks_file})',
+            "task_exit=0",
+            'for input_path in "${inputs[@]}"; do',
+            '    ORIG=$(dirname "$input_path")',
+            '    INPUT=$(basename "$input_path")',
+            "    NAME=${INPUT%.*}",
+            "    OUTPUT=$NAME.out",
+            "    # Each input runs in a subshell, its lines written to its own record",
+            "    (",
+        ]
+    else:
+        origin, input_file = os.path.split(job.input)
+        name = os.path.splitext(input_file)[0]
+        lines += [
+            "",
+            "# Input file and its folder",
+            f"ORIG={shlex.quote(origin)}",
+            f"INPUT={shlex.quote(input_file)}",
+            f"NAME={shlex.quote(name)}",
+            f"OUTPUT={shlex.quote(args.output or name + '.out')}",
+        ]
+
+    # The run of one input
+    run = [
+        "",
+        "# The Q-Chem command, found now that the environment is set",
+        f"QCHEM=$(command -v {qchem})",
+        f'if [ -z "$QCHEM" ]; then echo "Error: Q-Chem not found:" {qchem}; exit 1; fi',
+        "",
+        "# Set scratch directory: a new one for this run, as Q-Chem's QCSCRATCH",
+        f"JOB_ID={scheduler.job_id}",
+        f'export QCSCRATCH="{scratch}/$NAME"',
+        'mkdir -p "$(dirname "$QCSCRATCH")"',
+        'mkdir "$QCSCRATCH" || { echo "Error: Failed to create scratch directory $QCSCRATCH"; exit 1; }',
+        "",
+        "# Start Q-Chem job: the record of the run",
+        f'echo "=== qqchem {VERSION}: {scheduler.name} job $JOB_ID on $(hostname), $(date "+%F %T")"',
+        'echo "Directory: $ORIG"',
+        'echo "Scratch:   $QCSCRATCH"',
+        f"echo {shlex.quote(record_resources)}",
+        f"echo {shlex.quote(record_build)}",
+        'echo "Program:   $QCHEM, sha256 $(sha256sum "$QCHEM" | head -c 64), QC=$QC"',
+        "",
+        "# Change to the input's folder: Q-Chem runs there",
+        'cd "$ORIG" || { echo "Error: Failed to change directory"; exit 1; }',
+    ]
+    if args.keep_attempts:
+        run += [
+            "",
+            "# An earlier run of this input, known by its output file, goes into a folder of its own: the files its",
+            "# record lists as copied back, its output and its record. This run's record, begun as <record>.new,",
+            "# then takes the record's name.",
+            "RECORD=$ORIG/$NAME.err" if job.array else f"RECORD={shlex.quote(job.record)}",
+            'if [ -e "$OUTPUT" ]; then',
+            "    ATTEMPT_DIR=$ORIG/attempt-$NAME-$(date +%Y-%m-%dT%H%M%S)",
+            '    mkdir "$ATTEMPT_DIR" || { echo "Error: Failed to create $ATTEMPT_DIR"; exit 1; }',
+            """    { sed -n 's/^Copied back: //p' "$RECORD"; echo "$OUTPUT"; echo "$RECORD"; } 2>/dev/null |""",
+            "        while IFS= read -r file; do",
+            '            if [ -e "$file" ]; then mv "$file" "$ATTEMPT_DIR/"; fi',
+            "        done",
+            "fi",
+            'mv "$RECORD.new" "$RECORD"',
+        ]
+    run += [
+        "",
+        "# Run Q-Chem job; GNU time measures the peak memory",
+        f'TIME=({time_command} -o "$QCSCRATCH/.time" -f %M)',
+        f"if [ ! -x {time_command} ]; then TIME=(); fi",
+        "start_time=$(date +%s)",
+        '"${TIME[@]}" "$QCHEM" ' + " ".join(arguments) + " < /dev/null",
+        "exit_code=$?",
+        'echo "Finished:  $(date "+%F %T"), exit code $exit_code, elapsed $(($(date +%s) - start_time)) s"',
+        'peak_kb=$(tail -n 1 "$QCSCRATCH/.time" 2>/dev/null)',
+        'if [ -n "$peak_kb" ]; then echo "Memory:    peak $((peak_kb / 1024)) MB (largest process)"; fi',
+    ]
+    if args.save or args.save_all:
+        run += [
+            "",
+            "# Copy saved files back to the input's folder",
+            'if [ -d "$QCSCRATCH/${NAME}_scratch" ]; then',
+            '    if cp -R "$QCSCRATCH/${NAME}_scratch" .; then',
+            '        echo "Copied back: ${NAME}_scratch"',
+            "    else",
+            '        echo "Error: Failed to copy saved files"',
+            "        exit_code=1",
+            "    fi",
+            "fi",
+        ]
+    run += ["", "# Clean up scratch directory; it is kept when the run failed"]
+    if args.save_scratch:
+        run.append('echo "Scratch directory kept: $(hostname):$QCSCRATCH"')
+    else:
+        run += [
+            'if [ "$exit_code" -eq 0 ]; then',
+            '    rm -rf "$QCSCRATCH"',
+            '    rmdir "$(dirname "$QCSCRATCH")" 2>/dev/null',
+            "else",
+            '    echo "Scratch directory kept: $(hostname):$QCSCRATCH"',
+            "fi",
+        ]
+
+    # The end: a single job exits with the run's exit code; a job array closes the loop over the task's inputs
+    if job.array:
+        lines += [" " * 8 + line if line else "" for line in run]
+        lines += [
+            "",
+            "        exit $exit_code",
+            '    ) > "$ORIG/$NAME.err' + (".new" if args.keep_attempts else "") + '" 2>&1',
+            "    exit_code=$?",
+            '    echo "$NAME: exit code $exit_code"',
+            '    if [ "$task_exit" -eq 0 ]; then task_exit=$exit_code; fi',
+            "done",
+            "",
+            "exit $task_exit",
+        ]
+    else:
+        lines += run + ["", "exit $exit_code"]
+
+    with open(job.script, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+    os.chmod(job.script, 0o755)
+
+
+def submit_job(job, args, settings, scheduler):
+    """
+    Submit the job using sbatch or qsub and handle the output.
+
+    Args:
+        job (Job): The job, its script generated.
+        args (argparse.Namespace): Parsed command-line arguments.
+        settings (dict): The settings in force.
+        scheduler (Slurm or Pbs): The scheduler.
+
+    Raises:
+        SubmissionError: If job submission fails.
+    """
+    if args.dryrun:
+        print(f"Dry run: job script written to {job.script}")
+        return
+    command = settings[scheduler.submit_setting]
+    try:
+        result = subprocess.run(
+            shlex.split(command) + [os.path.basename(job.script)],
+            cwd=os.path.dirname(job.script),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
         )
-    
-    # Submit the job
-    submit_job(slurm_script, args)
+    except FileNotFoundError:
+        raise SubmissionError(f"{command} not found: no {scheduler.name} here?")
+    if result.returncode != 0:
+        raise SubmissionError(f"Failed to submit job. {command} returned an error:\n{result.stderr.strip()}")
+    job_id = scheduler.submitted.search(result.stdout)
+    if not job_id:
+        raise SubmissionError(f"Failed to parse job ID from the output of {command}: {result.stdout.strip()}")
+    print(f"Submitted job {job_id.group(1)} ({os.path.basename(job.script)})")
+    if not args.save_script:
+        os.unlink(job.script)
 
 
-if __name__ == '__main__':
-    main()
+def main(argv=None, script_dir=None):
+    """
+    Main function to parse arguments and run the Q-Chem job submission.
+
+    Args:
+        argv (list): The command line without the program name (default: this call's).
+        script_dir (str): The folder whose qqchem.conf is read (default: this script's).
+
+    Returns:
+        int: The exit code: 0, or 2 after an error.
+    """
+    args = parse_arguments(sys.argv[1:] if argv is None else argv)
+    try:
+        # Load the settings: defaults, config files, environment, flags
+        settings, builds, sources = load_settings(args, script_dir or os.path.dirname(os.path.realpath(__file__)))
+        if args.show_config:
+            show_config(settings, builds, sources)
+            return 0
+
+        # Retrieve Q-Chem version settings and the scheduler
+        build = handle_version_settings(settings, builds)
+        scheduler = select_scheduler(settings)
+
+        # Read each input, process its parallel and memory settings and validate its resources
+        inputs = read_input_list(args.list) if args.list else args.inputs
+        jobs = prepare_jobs(inputs, args, settings, scheduler)
+
+        # Generate the job scripts, then submit the jobs
+        for job in jobs:
+            generate_job_script(job, args, settings, build, scheduler)
+        for job in jobs:
+            submit_job(job, args, settings, scheduler)
+    except SubmissionError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
