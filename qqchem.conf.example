@@ -1,0 +1,84 @@
+# qqchem settings. Copy this file to qqchem.conf beside the script, for everyone who uses that copy of qqchem, or to
+# ~/.config/qqchem/config, for yourself, and fill it in.
+#
+# A flag wins over QQCHEM_<KEY> in the environment, which wins over ~/.config/qqchem/config, which wins over
+# qqchem.conf.
+#   [qqchem]              the settings
+#   [host PATTERN]        the settings on the machines whose name matches the glob: the host name, $CLUSTER_NAME, or
+#                         inside a Slurm job the cluster's name
+#   [build NAME]          one Q-Chem build (qqchem -v NAME)
+#   [build NAME PATTERN]  a build, or what differs in it, on the machines whose name matches the glob
+# qqchem --show-config prints what a run would use.
+
+[qqchem]
+# slurm or pbs (Torque)
+scheduler = slurm
+# the build a job uses (-v)
+version = 6.3
+
+# resources; an empty value leaves the request out and the scheduler's default applies
+partition =
+# NAME:CORES or NAME:CORES:MEMORY of a node per partition, to refuse what no node holds
+partitions =
+# MPI processes (-p): above 1, Q-Chem runs with -mpi -np
+parallel = 1
+# CPUs per process (-c): Q-Chem's OpenMP threads, -nt
+cpus = 1
+# memory per CPU (-M): MB, or e.g. 4G
+mem_per_cpu =
+# wall time (-t), in Slurm's format: 30 (minutes), 12:00:00, 2-00:00:00
+walltime =
+nodename =
+# nodes to exclude (Slurm), comma-separated; -x adds to these
+exclude =
+
+# scratch per job; $USER and $JOB_ID are the job's; each input gets <scratch>/<name>, which is its QCSCRATCH
+scratch = /tmp/$USER/qqchem-$JOB_ID
+# a setup file that sets Q-Chem up in place of a build (--qcsetup); empty: the build that 'version' names
+qcsetup =
+
+# arrays (--list): inputs per task, tasks at once, the scheduler's largest array
+batch = 1
+throttle =
+array_max = 1000
+
+# GNU time, for the peak memory; empty to run without
+time_command = /usr/bin/time
+sbatch = sbatch
+qsub = qsub
+
+[host login*]
+partition = batch
+partitions = batch:64:256G, long:48:192G
+mem_per_cpu = 4000
+walltime = 2-00:00:00
+scratch = /scratch/$USER/qqchem-$JOB_ID
+
+# One section per Q-Chem build, set up in the way that fits it:
+#   modules       the modules that bring it, e.g. a qchem module of the cluster
+#   export        environment variables, one 'export NAME = VALUE' line each, set in this order
+#   qcsetup       a setup file the job sources after the modules and variables, for what needs shell logic
+#   mpi_modules   modules to load for a run with MPI processes (-p above 1)
+#   qchem         the Q-Chem command, if it is not 'qchem'
+#   label         for the job's record
+# The job sets QCSCRATCH itself, after all of these: leave it out.
+
+# a Q-Chem that a module brings
+[build 6.3]
+modules = qchem/6.3
+mpi_modules = gcc/13.2.0 openmpi/5.0.3
+label = Q-Chem 6.3
+
+# a Q-Chem of one's own, in a folder: what a qcsetup file would export
+[build dev]
+modules = intel/2024.1
+export QC = /path/to/qchem-dev
+export QCAUX = /path/to/qcaux
+export QCRSH = ssh
+export QCMPI = openmpi
+export PATH = $PATH:$QC/bin:$QC/bin/perl
+label = Q-Chem, my build
+
+# what differs in that build on some machines: this adds one variable there
+[build dev login2*]
+export LD_LIBRARY_PATH = /path/to/gcc/lib64:$LD_LIBRARY_PATH
